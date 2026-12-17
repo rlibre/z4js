@@ -14,191 +14,174 @@
  * that can be found in the LICENSE file or at https://opensource.org/licenses/MIT.
  **/
 
-// SQLite access in the tagged template style of postgres.js, built on
-// node:sqlite (no dependency). Meant for small projects and desktop mode,
-// Postgres stays the choice for sites.
+// SQLite access in the tagged template style of postgres.js, built on node:sqlite (no
+// dependency). Meant for small projects and desktop mode, Postgres stays the choice
+// for sites. Imported from its own path, with a default export (see below):
+//
+//   import database from "@r-libre/z4js/sqlite";
+//   const sql = database( join( config.data, "app.db" ), { exclusive: !config.debug } );
+//   await Database.main.open( sql );
 //
 // Values are always bound as parameters, never written into the SQL text.
-// node:sqlite is synchronous: a query runs as soon as it is awaited and returns
-// an already settled promise, so the calling code is the same as with postgres.js.
+// node:sqlite is synchronous: a query runs as soon as it is awaited and returns an
+// already settled promise, so the calling code is the same as with postgres.js.
 //
-// One connection only: while a transaction is open, the queries made outside of
-// it wait in a FIFO queue and run once it ends, so they never land inside it.
+// One connection only: while a transaction is open, the queries made outside of it
+// wait in a FIFO queue and run once it ends, so they never land inside it.
 //
 // Conversions:
 // - written: boolean -> 0/1, Date -> ISO text, plain object or array -> JSON text,
 //   integers beyond Number.MAX_SAFE_INTEGER are refused (as numbers or bigints)
 // - read: columns declared boolean, date / datetime / timestamp* or json are
 //   converted back; integers beyond Number.MAX_SAFE_INTEGER are refused by node:sqlite
+//
+// The connection carries the SQLite dialect (dialect.ts): Database.open reads it.
 
 // node:sqlite is loaded by the first sqlite( ) call only: a Postgres project never loads it
 import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from "node:sqlite";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { dropOldest, isDate, isIntNumber, isNumber, isPlainObject, isUIntNumber } from "./tools";
+import type { Db, DbRoot, DbTransaction, Dialect } from "./dialect";
+import { attachDialect, upsertVersion } from "./dialect";
+import { compile, isActive, makeTemplateFunction } from "./sql-template";
+import type { Helper, Query, Result, Row, TemplateRules, TransactionState } from "./sql-template";
+import { dropOldest, errorCode, isDate, isIntNumber, isNumber, isPlainObject, isUIntNumber } from "./tools";
 
 const DEFAULT_CACHE_SIZE = 100;
 const FINISHED = "sqlite: the transaction is finished";
 const DEFAULT_MAX_TRANSACTION_MS = 30_000;
 
 // code of the error rejecting a transaction rolled back by maxTransactionMs
-export const TX_TIMEOUT_CODE = "SQLITE_TX_TIMEOUT";
-
-// marks the handles made here, so that shared code (models) can tell SQLite from Postgres
-const SQLITE_HANDLE = Symbol( "z4js.sqlite" );
-
-export function isSqlite( db: unknown ): db is SqliteSql | SqliteTx {
-	return typeof db === "function" && SQLITE_HANDLE in db;
-}
+export const TRANSACTION_TIMEOUT_CODE = "SQLITE_TX_TIMEOUT";
 
 const MAX_SAFE_BIGINT = BigInt( Number.MAX_SAFE_INTEGER );
 const MIN_SAFE_BIGINT = BigInt( Number.MIN_SAFE_INTEGER );
 
-export type Row = Record<string, unknown>;
+// ### Types ####################################################################
 
-export interface ResultMeta {
-	// rows returned, or rows changed for a statement that returns nothing
-	count: number;
-	// set by statements that return nothing (insert without returning...)
-	lastInsertRowid: number | bigint;
-}
+// the queries and their results: the same for every driver of z4js
+export { Helper, Query } from "./sql-template";
+export type { Result, ResultMeta, Row } from "./sql-template";
 
-export type Result<T extends readonly object[] = Row[]> = T & ResultMeta;
-
+/**
+ * Options of a connection.
+ */
 export interface SqliteOptions {
-	readOnly?: boolean;
-	// ms to wait when another process holds a lock on the file (node:sqlite default: 0)
-	busyTimeout?: number;
-	// prepared statements kept (least recently used are dropped), 0 disables the cache
-	cacheSize?: number;
-	// ms, a transaction still open after that is rolled back; 0 = no limit
-	maxTransactionMs?: number;
+	readOnly?: boolean;			// opened read-only: required by a read-only Database
+	busyTimeout?: number;		// ms to wait when another process holds a lock on the file (node:sqlite default: 0)
+	cacheSize?: number;			// prepared statements kept (least recently used are dropped), 0 disables the cache
+	maxTransactionMs?: number;	// ms, a transaction still open after that is rolled back; 0 = no limit
 	// the only connection to the file (single instance, z4js keeps state in memory): the
-	// lock of the file is taken at the opening and held until end( ). another process
-	// or thread (SQL editor, a worker) can neither read nor write it meanwhile: a
-	// second instance fails to open. typically !config.debug
+	// lock of the file is taken at the opening and held until end( ). another process or
+	// thread (SQL editor, a worker) can neither read nor write it meanwhile: a second
+	// instance fails to open. typically !config.debug
 	exclusive?: boolean;
 }
 
+/**
+ * Options of a transaction.
+ */
 export interface BeginOptions {
-	maxTransactionMs?: number;
+	maxTransactionMs?: number;	// replaces the one of the connection for this transaction only
 }
 
-// what both the connection and a transaction offer: what a model sees (Model<SqliteDb>)
+/**
+ * What both the connection and a transaction offer: what a model sees (Model<SqliteDb>).
+ */
 export interface SqliteDb {
+	/**
+	 * A query: runs when awaited, or is inlined when used inside another query.
+	 */
 	<T extends readonly object[] = Row[]>( strings: TemplateStringsArray, ...values: unknown[] ): Query<T>;
-	// identifier: sql( "name" ), or list / insert / update helper: sql( value, ...columns )
+
+	/**
+	 * An identifier, sql( "name" ), or a list / insert / update helper,
+	 * sql( value, ...columns ), rendered according to the keyword before it.
+	 */
 	( value: unknown, ...columns: string[] ): Helper;
 }
 
+/**
+ * The connection: opens the transactions, closes the file.
+ */
 export interface SqliteSql extends SqliteDb {
-	// options.maxTransactionMs replaces the one of the connection for this transaction only
-	begin<R>( fn: ( tx: SqliteTx ) => R | Promise<R>, options?: BeginOptions ): Promise<R>;
-	// closes the database once the pending queries and transactions are done
+	/**
+	 * Runs fn in a transaction: committed when it resolves, rolled back when it throws
+	 * or after maxTransactionMs.
+	 */
+	begin<R>( fn: ( tx: SqliteTransaction ) => R | Promise<R>, options?: BeginOptions ): Promise<R>;
+
+	/**
+	 * Closes the database once the pending queries and transactions are done.
+	 */
 	end( ): Promise<void>;
 }
 
-export interface SqliteTx extends SqliteDb {
-	savepoint<R>( fn: ( tx: SqliteTx ) => R | Promise<R> ): Promise<R>;
+/**
+ * A transaction in progress.
+ */
+export interface SqliteTransaction extends SqliteDb {
+	/**
+	 * Runs fn in a savepoint of this transaction, rolled back to it if fn throws.
+	 */
+	savepoint<R>( fn: ( tx: SqliteTransaction ) => R | Promise<R> ): Promise<R>;
 }
 
-export function sqlite( path: string, options: SqliteOptions = {} ): SqliteSql {
-	return makeSql( new Engine( path, options ), null ) as SqliteSql;
+// the engine of each connection made here: the dialect reads its options
+const engines = new WeakMap<object, Engine>( );
+
+/**
+ * Opens the SQLite file and returns its connection, which carries the SQLite dialect.
+ */
+function sqlite( path: string, options: SqliteOptions = {} ): SqliteSql {
+	const engine = new Engine( path, options );
+	const sql = makeSql( engine, null ) as SqliteSql;
+
+	engines.set( sql, engine );
+	return attachDialect( sql, SQLITE );
 }
 
-// -- query building -----------------------------------------------------------
+// the only default export of z4js: every driver path exports its connection function
+// by default, so that changing database changes only the path of the import
+export default sqlite;
 
-// lazy, like postgres.js: runs when awaited, or is inlined when used inside another query
-export class Query<T extends readonly object[] = Row[]> implements PromiseLike<Result<T>> {
-	private promise: Promise<Result<T>> = null;
+// ### Values ###################################################################
 
-	constructor( private readonly engine: Engine, private readonly txn: Txn,
-		readonly strings: TemplateStringsArray, readonly values: readonly unknown[] ) {
-	}
+// how SQLite compiles a template (sql-template.ts)
+const SQLITE_RULES: TemplateRules = { name: "sqlite", quote: "\"", convert: toSqlite };
 
-	then<A = Result<T>, B = never>( onfulfilled?: ( ( value: Result<T> ) => A | PromiseLike<A> ),
-		onrejected?: ( ( reason: unknown ) => B | PromiseLike<B> ) ): Promise<A | B> {
-		return this.execute( ).then( onfulfilled, onrejected );
-	}
-
-	catch<B = never>( onrejected?: ( ( reason: unknown ) => B | PromiseLike<B> ) ): Promise<Result<T> | B> {
-		return this.execute( ).catch( onrejected );
-	}
-
-	finally( onfinally?: ( ( ) => void ) ): Promise<Result<T>> {
-		return this.execute( ).finally( onfinally );
-	}
-
-	private execute( ): Promise<Result<T>> {
-		return this.promise ??= this.engine.run( this.txn, this.strings, this.values ) as unknown as Promise<Result<T>>;
-	}
-}
-
-// result of sql( value, ...columns ): rendered according to the keyword before it
-export class Helper {
-	constructor( readonly value: unknown, readonly columns: readonly unknown[] ) {
-	}
-}
-
-interface Compiled {
-	text: string;
-	params: SQLInputValue[];
-}
-
-const HELPER_KEYWORDS = /\b(insert|update|set|values|in|select|returning)\b/gi;
-
-function compile( strings: TemplateStringsArray, values: readonly unknown[] ): Compiled {
-	const out: Compiled = { text: "", params: [] };
-	append( out, strings, values );
-	return out;
-}
-
-function append( out: Compiled, strings: TemplateStringsArray, values: readonly unknown[] ): void {
-	out.text += strings[0];
-
-	for( let i = 0; i < values.length; i++ ) {
-		const v = values[i];
-
-		if( v instanceof Query ) {
-			append( out, v.strings, v.values );
-		}
-		else if( v instanceof Helper ) {
-			renderHelper( out, v );
-		}
-		else {
-			out.text += bind( out, v );
-		}
-
-		out.text += strings[i + 1];
-	}
-}
-
-function bind( out: Compiled, v: unknown ): string {
-	out.params.push( toSqlite( v, out.params.length + 1 ) );
-	return "?";
-}
-
-// the error never contains the value, only its position and kind
+/**
+ * The value as node:sqlite takes it, or throws. The error never contains the value,
+ * only its position (pos, from 1) and kind.
+ */
 function toSqlite( v: unknown, pos: number ): SQLInputValue {
 	switch( typeof v ) {
-		case "string":
+		case "string": {
 			return v;
-
-		case "number":
-			if( isNumber( v ) && ( !Number.isInteger( v ) || isIntNumber( v ) ) ) {
+		}
+		case "number": {
+			// a float, or an integer that converts back exactly; otherwise refused below
+			const isSafe = isNumber( v ) && ( !Number.isInteger( v ) || isIntNumber( v ) );
+			if( isSafe ) {
 				return v;
 			}
-			break;
 
-		case "bigint":
-			if( v >= MIN_SAFE_BIGINT && v <= MAX_SAFE_BIGINT ) {
+			break;
+		}
+		case "bigint": {
+			// a safe integer; otherwise refused below
+			const isSafe = v >= MIN_SAFE_BIGINT && v <= MAX_SAFE_BIGINT;
+			if( isSafe ) {
 				return v;
 			}
-			break;
 
-		case "boolean":
+			break;
+		}
+		case "boolean": {
 			return v ? 1 : 0;
-
-		case "object":
+		}
+		case "object": {
+			// null, bytes, a valid date, JSON for a list or a plain object; anything else
+			// is refused below
 			if( !v ) {
 				return null;
 			}
@@ -207,6 +190,7 @@ function toSqlite( v: unknown, pos: number ): SQLInputValue {
 				return v;
 			}
 
+			// a valid date as ISO text; an invalid one is refused
 			if( isDate( v ) ) {
 				return v.toISOString( );
 			}
@@ -218,14 +202,21 @@ function toSqlite( v: unknown, pos: number ): SQLInputValue {
 			if( Array.isArray( v ) || isPlainObject( v ) ) {
 				return JSON.stringify( v );
 			}
+
 			break;
+		}
 	}
 
+	// every other value: throws
 	throw new TypeError( `sqlite: parameter ${pos}: unsupported value (${describe( v )})` );
 }
 
+/**
+ * The kind of a refused value, for the error message (never the value itself).
+ */
 function describe( v: unknown ): string {
-	if( typeof v === "number" || typeof v === "bigint" ) {
+	const isNumeric = typeof v === "number" || typeof v === "bigint";
+	if( isNumeric ) {
 		return `${typeof v} out of range`;
 	}
 
@@ -233,228 +224,161 @@ function describe( v: unknown ): string {
 		return "invalid date";
 	}
 
-	return typeof v === "object" ? ( v?.constructor?.name ?? "object" ) : typeof v;
-}
-
-function ident( name: unknown ): string {
-	if( typeof name !== "string" ) {
-		throw new TypeError( "sqlite: identifier must be a string" );
+	if( typeof v === "object" ) {
+		return v?.constructor?.name ?? "object";
 	}
 
-	const parts = name.split( "." );
-	if( parts.some( p => p.length === 0 || p.includes( "\0" ) ) ) {
-		throw new Error( "sqlite: invalid identifier" );
-	}
-
-	return parts.map( p => `"${p.replace( /"/g, '""' )}"` ).join( "." );
+	return typeof v;
 }
 
-function lastKeyword( text: string ): string {
-	let kw: string = null;
-	for( const m of text.matchAll( HELPER_KEYWORDS ) ) {
-		kw = m[1].toLowerCase( );
-	}
-
-	return kw;
-}
-
-// explicit columns win (they act as a whitelist), otherwise the keys of the object
-function columnsOf( row: Record<string, unknown>, columns: readonly unknown[] ): readonly unknown[] {
-	return columns.length > 0 ? columns : Object.keys( row );
-}
-
-function renderHelper( out: Compiled, h: Helper ): void {
-	const { value, columns } = h;
-
-	if( typeof value === "string" ) {
-		out.text += ident( value );
-		return;
-	}
-
-	const kw = lastKeyword( out.text );
-
-	switch( kw ) {
-		// in ${sql( [1, 2] )} -> (?, ?)   values ${sql( [[1, 2], [3, 4]] )} -> (?, ?), (?, ?)
-		case "in":
-		case "values": {
-			if( !Array.isArray( value ) || ( kw === "values" && value.length === 0 ) ) {
-				break;
-			}
-
-			const nested = value.length > 0 && Array.isArray( value[0] );
-			if( value.some( r => Array.isArray( r ) !== nested ) ) {
-				break;
-			}
-
-			const rows: unknown[][] = nested ? value : [value];
-			out.text += rows.map( r => `(${r.map( v => bind( out, v ) ).join( ", " )})` ).join( ", " );
-			return;
-		}
-
-		// select ${sql( ["a", "b"] )} -> "a", "b"
-		case "select":
-		case "returning": {
-			const cols = Array.isArray( value ) ? value : isPlainObject( value ) ? columnsOf( value, columns ) : [];
-			if( cols.length === 0 ) {
-				break;
-			}
-
-			out.text += cols.map( ident ).join( ", " );
-			return;
-		}
-
-		// insert into t ${sql( obj or [obj, ...], ...columns )} -> ("a", "b") values (?, ?), ...
-		case "insert": {
-			const rows = Array.isArray( value ) ? value : [value];
-			if( rows.length === 0 || !rows.every( isPlainObject ) ) {
-				break;
-			}
-
-			const cols = columnsOf( rows[0], columns );
-			if( cols.length === 0 ) {
-				break;
-			}
-
-			// a missing column binds undefined, which is refused
-			out.text += `(${cols.map( ident ).join( ", " )}) values `
-				+ rows.map( r => `(${cols.map( c => bind( out, r[c as string] ) ).join( ", " )})` ).join( ", " );
-			return;
-		}
-
-		// update t set ${sql( obj, ...columns )} -> "a" = ?, "b" = ?
-		case "update":
-		case "set": {
-			if( !isPlainObject( value ) ) {
-				break;
-			}
-
-			const cols = columnsOf( value, columns );
-			if( cols.length === 0 ) {
-				break;
-			}
-
-			out.text += cols.map( c => `${ident( c )} = ${bind( out, value[c as string] )}` ).join( ", " );
-			return;
-		}
-	}
-
-	throw new Error( `sqlite: sql() helper not supported here (${kw ?? "no keyword"})` );
-}
-
-// -- reading ------------------------------------------------------------------
+// ### Reading ##################################################################
 
 type Converter = ( v: SQLOutputValue ) => unknown;
 
+/**
+ * The converter of a column from its declared type (boolean, date / datetime /
+ * timestamp*, json), null if its values are returned as they are.
+ */
 function converterFor( declared: string ): Converter {
-	const t = declared?.toLowerCase( ) ?? "";
+	const type = declared?.toLowerCase( ) ?? "";
 
-	if( t.startsWith( "bool" ) ) {
+	if( type.startsWith( "bool" ) ) {
 		return v => v === null ? null : v !== 0 && v !== 0n;
 	}
 
-	if( t === "date" || t === "datetime" || t.startsWith( "timestamp" ) ) {
+	const isDateType = type === "date" || type === "datetime" || type.startsWith( "timestamp" );
+	if( isDateType ) {
 		return v => typeof v === "string" || typeof v === "number" ? new Date( v ) : v;
 	}
 
-	if( t === "json" ) {
+	if( type === "json" ) {
 		return v => typeof v === "string" ? JSON.parse( v ) : v;
 	}
 
 	return null;
 }
 
-interface Prepared {
-	stmt: StatementSync;
-	// returns rows (select, returning...), otherwise run() gives the changes
-	reader: boolean;
-	converters: [string, Converter][];
-}
+/**
+ * The converters of the columns of the statement, from their declared types.
+ */
+function convertersOf( stmt: StatementSync ): [string, Converter][] {
+	const converters: [string, Converter][] = [];
 
-// -- engine -------------------------------------------------------------------
-
-// one per transaction or savepoint; done once it is committed, rolled back or timed out
-interface Txn {
-	done: boolean;
-	parent: Txn;
-}
-
-function isActive( t: Txn ): boolean {
-	for( let x: Txn = t; x; x = x.parent ) {
-		if( x.done ) {
-			return false;
+	for( const c of stmt.columns( ) ) {
+		const convert = converterFor( c.type );
+		if( convert ) {
+			converters.push( [c.name, convert] );
 		}
 	}
 
-	return true;
+	return converters;
 }
 
-// the SQLite connection behind the sql functions: runs the queries, caches the
-// prepared statements and queues the queries made during a transaction
+// a prepared statement and how to read its rows
+interface Prepared {
+	stmt: StatementSync;				// the statement of node:sqlite
+	reader: boolean;					// returns rows (select, returning...), otherwise run( ) gives the changes
+	converters: [string, Converter][];	// the columns to convert, by name; read again after a compilation
+}
+
+// ### Engine ###################################################################
+
+/**
+ * The SQLite connection behind the sql functions: runs the queries, caches the
+ * prepared statements and queues the queries made during a transaction.
+ */
 class Engine {
-	private readonly db: DatabaseSync;
-	private readonly cache = new Map<string, Prepared>( );
-	private readonly cacheSize: number;
-	private readonly maxTransactionMs: number;
+	readonly readOnly: boolean;						// opened read-only
+
+	private readonly _db: DatabaseSync;				// the file
+	private readonly _cache = new Map<string, Prepared>( );	// prepared statements by SQL text, least recently used first
+	private readonly _cacheSize: number;			// statements kept at most
+	private readonly _maxTransactionMs: number;		// default limit of a transaction, 0 = none
 
 	// transaction running now, the queries made outside of it wait in the queue
-	private current: Txn = null;
-	private readonly queue: ( ( ) => void )[] = [];
+	private _current: TransactionState = null;
+	private readonly _queue: ( ( ) => void )[] = [];
 
-	// the transaction whose callback is running: detects the use of the root
-	// handle inside it, which would otherwise wait for itself forever
-	private readonly context = new AsyncLocalStorage<Txn>( );
+	// the transaction whose callback is running: detects the use of the root handle
+	// inside it, which would otherwise wait for itself forever
+	private readonly _context = new AsyncLocalStorage<TransactionState>( );
 
-	private savepoints = 0;
-	private ended: Promise<void> = null;
+	private _savepoints = 0;					// counter of the savepoint names
+	private _ended: Promise<void> = null;		// end( ) called: the closing of the file
+	private _compiled = false;					// set by the authorizer: SQLite compiled a statement (see _exec)
 
+	/**
+	 * Opens the file with the options; with exclusive, takes its lock now.
+	 */
 	constructor( path: string, options: SqliteOptions ) {
-		this.cacheSize = options.cacheSize ?? DEFAULT_CACHE_SIZE;
-		this.maxTransactionMs = options.maxTransactionMs ?? DEFAULT_MAX_TRANSACTION_MS;
+		this._cacheSize = options.cacheSize ?? DEFAULT_CACHE_SIZE;
+		this._maxTransactionMs = options.maxTransactionMs ?? DEFAULT_MAX_TRANSACTION_MS;
+		this.readOnly = options.readOnly ?? false;
 
-		if( !isUIntNumber( this.cacheSize ) ) {
+		// the options, checked before the file is opened: throws on an invalid one
+		if( !isUIntNumber( this._cacheSize ) ) {
 			throw new Error( "sqlite: cacheSize must be a positive integer or 0" );
 		}
 
-		checkMaxTransactionMs( this.maxTransactionMs );
+		checkMaxTransactionMs( this._maxTransactionMs );
 
-		if( options.exclusive && options.readOnly ) {
+		if( options.exclusive && this.readOnly ) {
 			throw new Error( "sqlite: exclusive and readOnly exclude each other" );
 		}
 
-		const { DatabaseSync } = process.getBuiltinModule( "node:sqlite" );
-		this.db = new DatabaseSync( path, { readOnly: options.readOnly ?? false, timeout: options.busyTimeout ?? 0 } );
+		const { DatabaseSync, constants } = process.getBuiltinModule( "node:sqlite" );
+		this._db = new DatabaseSync( path, { readOnly: this.readOnly, timeout: options.busyTimeout ?? 0 } );
 
-		// the lock is taken by a write transaction, and kept after it in this mode
+		// SQLite compiles a cached statement again by itself when the schema changed
+		// since its last run (a migration, a rollback, another connection): the
+		// authorizer, called at each compilation, tells it to _exec, which reads its
+		// columns again. it allows everything, as without an authorizer
+		this._db.setAuthorizer( ( ) => {
+			this._compiled = true;
+			return constants.SQLITE_OK;
+		} );
+
+		// the lock is taken by a write transaction, and kept after it in this mode.
+		// throws if another instance holds it
 		if( options.exclusive ) {
 			try {
-				this.db.exec( "pragma locking_mode = exclusive; begin exclusive; commit" );
+				this._db.exec( "pragma locking_mode = exclusive; begin exclusive; commit" );
 			}
 			catch( e ) {
-				this.db.close( );
+				this._db.close( );
 				throw new Error( `sqlite: ${path} is used by another instance (exclusive)`, { cause: e } );
 			}
 		}
 	}
 
-	run( txn: Txn, strings: TemplateStringsArray, values: readonly unknown[] ): Promise<Result> {
+	/**
+	 * Runs a query: in its transaction (txn), or on the connection, after the
+	 * transaction running now if any. Never throws: an error rejects the promise.
+	 */
+	run( txn: TransactionState, strings: TemplateStringsArray, values: readonly unknown[] ): Promise<Result> {
 		try {
-			const { text, params } = compile( strings, values );
+			const compiled = compile( strings, values, SQLITE_RULES );
+			const text = compiled.text;
+			const params = compiled.params as SQLInputValue[];
 
+			// in a transaction: returns its result now. rejected if the transaction is over
 			if( txn ) {
 				if( !isActive( txn ) ) {
 					throw new Error( FINISHED );
 				}
 
-				return Promise.resolve( this.exec( text, params ) );
+				return Promise.resolve( this._exec( text, params ) );
 			}
 
-			this.checkRoot( );
+			// on the connection: rejected once ended, or from inside a transaction
+			this._checkRoot( );
 
-			if( this.current ) {
+			// during a transaction: returns a promise, settled once the query has run
+			if( this._current ) {
 				return new Promise( ( resolve, reject ) => {
-					this.queue.push( ( ) => {
+					this._queue.push( ( ) => {
 						try {
-							resolve( this.exec( text, params ) );
+							resolve( this._exec( text, params ) );
 						}
 						catch( e ) {
 							reject( e );
@@ -463,29 +387,34 @@ class Engine {
 				} );
 			}
 
-			return Promise.resolve( this.exec( text, params ) );
+			return Promise.resolve( this._exec( text, params ) );
 		}
 		catch( e ) {
 			return Promise.reject( e );
 		}
 	}
 
-	begin<R>( fn: ( tx: SqliteTx ) => R | Promise<R>, options: BeginOptions = {} ): Promise<R> {
-		const maxMs = options.maxTransactionMs ?? this.maxTransactionMs;
+	/**
+	 * Runs fn in a transaction, after the one running now if any.
+	 */
+	begin<R>( fn: ( tx: SqliteTransaction ) => R | Promise<R>, options: BeginOptions = {} ): Promise<R> {
+		const maxMs = options.maxTransactionMs ?? this._maxTransactionMs;
 
+		// rejected once ended, from inside a transaction, or with an invalid limit
 		try {
-			this.checkRoot( );
+			this._checkRoot( );
 			checkMaxTransactionMs( maxMs );
 		}
 		catch( e ) {
 			return Promise.reject( e );
 		}
 
+		// started now, or queued after the transaction running now
 		return new Promise<R>( ( resolve, reject ) => {
-			const start = ( ) => this.transaction( fn, maxMs ).then( resolve, reject );
+			const start = ( ) => this._transaction( fn, maxMs ).then( resolve, reject );
 
-			if( this.current ) {
-				this.queue.push( start );
+			if( this._current ) {
+				this._queue.push( start );
 			}
 			else {
 				start( );
@@ -493,84 +422,101 @@ class Engine {
 		} );
 	}
 
-	savepoint<R>( parent: Txn, fn: ( tx: SqliteTx ) => R | Promise<R> ): Promise<R> {
+	/**
+	 * Runs fn in a savepoint of the parent transaction: released when fn resolves,
+	 * rolled back to when it throws.
+	 */
+	savepoint<R>( parent: TransactionState, fn: ( tx: SqliteTransaction ) => R | Promise<R> ): Promise<R> {
+		// rejected if the parent transaction is over, or if the savepoint cannot be made
 		if( !isActive( parent ) ) {
 			return Promise.reject( new Error( FINISHED ) );
 		}
 
-		const name = `__savepoint${++this.savepoints}`;
-		const txn: Txn = { done: false, parent };
+		const name = `__savepoint${++this._savepoints}`;
+		const txn: TransactionState = { done: false, parent };
 
 		try {
-			this.db.exec( `savepoint ${name}` );
+			this._db.exec( `savepoint ${name}` );
 		}
 		catch( e ) {
 			return Promise.reject( e );
 		}
 
-		return this.context.run( txn, async ( ) => fn( makeSql( this, txn ) as SqliteTx ) ).then(
-			v => {
-				txn.done = true;
-				if( !isActive( parent ) ) {
-					throw new Error( FINISHED );
-				}
-
-				this.db.exec( `release ${name}` );
-				return v;
-			},
-			e => {
-				txn.done = true;
-				if( isActive( parent ) ) {
-					this.db.exec( `rollback to ${name}` );
-					this.db.exec( `release ${name}` );
-				}
-
-				throw e;
+		// released if fn resolves while the parent still runs, rolled back to otherwise
+		const released = ( v: R ) => {
+			txn.done = true;
+			if( !isActive( parent ) ) {
+				throw new Error( FINISHED );
 			}
-		);
+
+			this._db.exec( `release ${name}` );
+			return v;
+		};
+
+		const failed = ( e: unknown ) => {
+			txn.done = true;
+			if( isActive( parent ) ) {
+				this._db.exec( `rollback to ${name}` );
+				this._db.exec( `release ${name}` );
+			}
+
+			throw e;
+		};
+
+		return this._context.run( txn, async ( ) => fn( makeSql( this, txn ) as SqliteTransaction ) ).then( released, failed );
 	}
 
+	/**
+	 * Closes the file once the pending queries and transactions are done (once).
+	 */
 	end( ): Promise<void> {
-		this.ended ??= new Promise<void>( resolve => {
+		this._ended ??= new Promise<void>( resolve => {
 			const close = ( ) => {
-				this.db.close( );
+				this._db.close( );
 				resolve( );
 			};
 
-			if( this.current ) {
-				this.queue.push( close );
+			if( this._current ) {
+				this._queue.push( close );
 			}
 			else {
 				close( );
 			}
 		} );
 
-		return this.ended;
+		return this._ended;
 	}
 
-	// root handle: refused once ended, or from inside a running transaction
-	private checkRoot( ): void {
-		if( this.ended ) {
+	/**
+	 * Throws once ended, or from inside a running transaction (the root handle would
+	 * wait for itself).
+	 */
+	private _checkRoot( ): void {
+		if( this._ended ) {
 			throw new Error( "sqlite: the database is closed" );
 		}
 
-		const inside = this.context.getStore( );
+		const inside = this._context.getStore( );
 		if( inside && isActive( inside ) ) {
 			throw new Error( "sqlite: inside a transaction, use its handle (tx) instead of sql" );
 		}
 	}
 
-	// must be called with no transaction running: it becomes the current one synchronously
-	private transaction<R>( fn: ( tx: SqliteTx ) => R | Promise<R>, maxMs: number ): Promise<R> {
+	/**
+	 * Opens the transaction and runs fn in it. Must be called with no transaction
+	 * running: it becomes the current one synchronously.
+	 */
+	private _transaction<R>( fn: ( tx: SqliteTransaction ) => R | Promise<R>, maxMs: number ): Promise<R> {
+		// rejected if the transaction cannot be opened
 		try {
-			this.db.exec( "begin immediate" );
+			this._db.exec( "begin immediate" );
 		}
 		catch( e ) {
 			return Promise.reject( e );
 		}
 
-		const txn: Txn = { done: false, parent: null };
-		this.current = txn;
+		const txn: TransactionState = { done: false, parent: null };
+		this._current = txn;
 
 		return new Promise<R>( ( resolve, reject ) => {
 			// ends the transaction (once), returns the commit error if any
@@ -583,7 +529,7 @@ class Engine {
 				let error: unknown = null;
 				if( commit ) {
 					try {
-						this.db.exec( "commit" );
+						this._db.exec( "commit" );
 					}
 					catch( e ) {
 						error = e;
@@ -591,12 +537,13 @@ class Engine {
 				}
 
 				// rollback asked, or a failed commit that left the transaction open
-				if( this.db.isTransaction ) {
-					this.db.exec( "rollback" );
+				if( this._db.isTransaction ) {
+					this._db.exec( "rollback" );
 				}
 
-				this.current = null;
-				this.drain( );
+				// the connection is free: the waiting work runs
+				this._current = null;
+				this._drain( );
 				return error;
 			};
 
@@ -608,111 +555,221 @@ class Engine {
 			};
 
 			const succeed = ( value: R ) => {
-				if( !txn.done ) {
-					const error = close( true );
-					if( !error ) {
-						resolve( value );
-					}
-					else {
-						reject( error );
-					}
+				if( txn.done ) {
+					return;
+				}
+
+				const error = close( true );
+				if( error ) {
+					reject( error );
+				}
+				else {
+					resolve( value );
 				}
 			};
 
-			const timer = maxMs > 0
-				? setTimeout( ( ) => fail( Object.assign( new Error( "sqlite: transaction too long, rolled back" ), { code: TX_TIMEOUT_CODE } ) ), maxMs )
-				: null;
-
+			// too long: rolled back, the function may still run but its queries are refused
+			const timer = maxMs > 0 ? setTimeout( ( ) => fail( transactionTooLong( ) ), maxMs ) : null;
 			timer?.unref( );
 
-			this.context.run( txn, async ( ) => fn( makeSql( this, txn ) as SqliteTx ) ).then( succeed, fail );
+			this._context.run( txn, async ( ) => fn( makeSql( this, txn ) as SqliteTransaction ) ).then( succeed, fail );
 		} );
 	}
 
-	// runs the waiting work in order, until a queued transaction takes the connection
-	private drain( ): void {
-		while( !this.current && this.queue.length > 0 ) {
-			this.queue.shift( )( );
+	/**
+	 * Runs the waiting work in order, until a queued transaction takes the connection.
+	 */
+	private _drain( ): void {
+		while( !this._current && this._queue.length > 0 ) {
+			const next = this._queue.shift( );
+			next( );
 		}
 	}
 
-	private exec( text: string, params: SQLInputValue[] ): Result {
-		const p = this.prepare( text );
+	/**
+	 * Runs a compiled query: its rows (converted), or the changes it made.
+	 */
+	private _exec( text: string, params: SQLInputValue[] ): Result {
+		const p = this._prepare( text );
 
-		if( p.reader ) {
-			const rows = p.stmt.all( ...params ) as Row[];
+		// a statement without rows: returns what it changed
+		if( !p.reader ) {
+			const r = p.stmt.run( ...params );
+			return Object.assign( [] as Row[], { count: Number( r.changes ), lastInsertRowid: r.lastInsertRowid } );
+		}
 
-			if( p.converters.length > 0 ) {
-				for( const row of rows ) {
-					for( const [name, convert] of p.converters ) {
-						row[name] = convert( row[name] as SQLOutputValue );
-					}
+		// the rows. iterate( ), not all( ): run just after a compilation, all( ) of
+		// node:sqlite still builds the rows with the columns of the previous one
+		this._compiled = false;
+		const rows = [...p.stmt.iterate( ...params )] as Row[];
+
+		// compiled again during the run, the schema changed: its columns may have too
+		if( this._compiled ) {
+			p.converters = convertersOf( p.stmt );
+		}
+
+		// the columns converted
+		if( p.converters.length > 0 ) {
+			for( const row of rows ) {
+				for( const [name, convert] of p.converters ) {
+					row[name] = convert( row[name] as SQLOutputValue );
 				}
 			}
-
-			return Object.assign( rows, { count: rows.length, lastInsertRowid: null } );
 		}
 
-		const r = p.stmt.run( ...params );
-		return Object.assign( [] as Row[], { count: Number( r.changes ), lastInsertRowid: r.lastInsertRowid } );
+		return Object.assign( rows, { count: rows.length, lastInsertRowid: null } );
 	}
 
-	private prepare( text: string ): Prepared {
-		const cached = this.cache.get( text );
+	/**
+	 * The prepared statement of the text, from the cache or prepared now.
+	 */
+	private _prepare( text: string ): Prepared {
+		// returns it from the cache: the most recently used goes to the end
+		const cached = this._cache.get( text );
 		if( cached ) {
-			// most recently used goes to the end
-			this.cache.delete( text );
-			this.cache.set( text, cached );
+			this._cache.delete( text );
+			this._cache.set( text, cached );
 			return cached;
 		}
 
-		const stmt = this.db.prepare( text );
-		const columns = stmt.columns( );
-		const converters: [string, Converter][] = [];
+		// prepared now, with the converters of its columns. throws on an SQL error
+		const stmt = this._db.prepare( text );
+		const p: Prepared = { stmt, reader: stmt.columns( ).length > 0, converters: convertersOf( stmt ) };
 
-		for( const c of columns ) {
-			const convert = converterFor( c.type );
-			if( convert ) {
-				converters.push( [c.name, convert] );
-			}
-		}
-
-		const p: Prepared = { stmt, reader: columns.length > 0, converters };
-
-		if( this.cacheSize > 0 ) {
-			dropOldest( this.cache, this.cacheSize );
-			this.cache.set( text, p );
+		if( this._cacheSize > 0 ) {
+			dropOldest( this._cache, this._cacheSize );
+			this._cache.set( text, p );
 		}
 
 		return p;
 	}
 }
 
+/**
+ * The error of a transaction rolled back by maxTransactionMs.
+ */
+function transactionTooLong( ): Error {
+	return Object.assign( new Error( "sqlite: transaction too long, rolled back" ), { code: TRANSACTION_TIMEOUT_CODE } );
+}
+
+/**
+ * Throws unless ms is an integer >= 0.
+ */
 function checkMaxTransactionMs( ms: number ): void {
 	if( !isUIntNumber( ms ) ) {
 		throw new Error( "sqlite: maxTransactionMs must be an integer >= 0" );
 	}
 }
 
-function isTemplate( v: unknown ): v is TemplateStringsArray {
-	return Array.isArray( v ) && Object.hasOwn( v, "raw" );
-}
-
-function makeSql( engine: Engine, txn: Txn ): SqliteSql | SqliteTx {
-	const sql = ( first: unknown, ...rest: unknown[] ) => isTemplate( first )
-		? new Query( engine, txn, first, rest )
-		: new Helper( first, rest );
-
-	Object.defineProperty( sql, SQLITE_HANDLE, { value: true } );
+/**
+ * The sql function of the engine: the connection (txn null) or a transaction.
+ */
+function makeSql( engine: Engine, txn: TransactionState ): SqliteSql | SqliteTransaction {
+	// a template makes a query run in txn, anything else a helper
+	const sql = makeTemplateFunction( { run: ( strings, values ) => engine.run( txn, strings, values ) } );
 
 	if( txn ) {
-		return Object.assign( sql, {
-			savepoint: <R>( fn: ( tx: SqliteTx ) => R | Promise<R> ) => engine.savepoint( txn, fn )
-		} ) as unknown as SqliteTx;
+		const savepoint = <R>( fn: ( tx: SqliteTransaction ) => R | Promise<R> ) => engine.savepoint( txn, fn );
+		return Object.assign( sql, { savepoint } ) as unknown as SqliteTransaction;
 	}
 
-	return Object.assign( sql, {
-		begin: <R>( fn: ( tx: SqliteTx ) => R | Promise<R>, options?: BeginOptions ) => engine.begin( fn, options ),
-		end: ( ) => engine.end( )
-	} ) as unknown as SqliteSql;
+	const begin = <R>( fn: ( tx: SqliteTransaction ) => R | Promise<R>, options?: BeginOptions ) => engine.begin( fn, options );
+	const end = ( ) => engine.end( );
+	return Object.assign( sql, { begin, end } ) as unknown as SqliteSql;
 }
+
+// ### Dialect ##################################################################
+
+// a table name without "schema." prefix is in the main database file (a prefix names
+// an attached database)
+const SQLITE_DEFAULT_SCHEMA = "main";
+
+// primary result codes that say something about the access to the database, not about
+// the SQL: busy, locked, nomem, readonly, ioerr, corrupt, full, cantopen, protocol
+const INFRA_ERRCODES = [5, 6, 7, 8, 10, 11, 13, 14, 15];
+
+/**
+ * What differs in SQLite, for Database and Model. Like information_schema.tables in
+ * Postgres, views count as tables; the field type is the declared one (as written in
+ * "create table").
+ */
+const SQLITE: Dialect = {
+	name: "sqlite",
+	defaultSchema: SQLITE_DEFAULT_SCHEMA,
+	transactionalDdl: true,
+
+	/**
+	 * True if the connection was opened read-only.
+	 */
+	async isReadOnly( connection: DbRoot ) {
+		return engines.get( connection )?.readOnly ?? false;
+	},
+
+	/**
+	 * Nothing to do: the single instance is the exclusive option of the connection.
+	 */
+	async lockInstance( ) {
+	},
+
+	/**
+	 * The migration transaction, with its own limit when given.
+	 */
+	async beginMigration<R>( connection: DbRoot, fn: ( db: DbTransaction ) => Promise<R>, maxTransactionMs: number ) {
+		return ( connection as unknown as SqliteSql ).begin( fn as unknown as ( tx: SqliteTransaction ) => Promise<R>, { maxTransactionMs } );
+	},
+
+	/**
+	 * Nothing to do: SQLite waits according to the busyTimeout of the connection.
+	 */
+	async setLockTimeout( ) {
+	},
+
+	/**
+	 * True if the table or the view exists.
+	 */
+	async tableExists( db: Db, schema: string, name: string ) {
+		const [r] = await db`select count(*) as n from pragma_table_list where schema = ${schema} and name = ${name}`;
+		return r.n > 0;
+	},
+
+	/**
+	 * True if the table has this column.
+	 */
+	async fieldExists( db: Db, schema: string, name: string, field: string ) {
+		const [r] = await db`select count(*) as n from pragma_table_info( ${name}, ${schema} ) where name = ${field}`;
+		return r.n > 0;
+	},
+
+	/**
+	 * The declared type of the column, null if there is no such column.
+	 */
+	async fieldType( db: Db, schema: string, name: string, field: string ) {
+		const [r] = await db`select type from pragma_table_info( ${name}, ${schema} ) where name = ${field}`;
+		return r ? r.type : null;
+	},
+
+	/**
+	 * True if the table has this index.
+	 */
+	async indexExists( db: Db, schema: string, name: string, index: string ) {
+		const [r] = await db`select count(*) as n from pragma_index_list( ${name}, ${schema} ) where name = ${index}`;
+		return r.n > 0;
+	},
+
+	writeVersion: upsertVersion,
+
+	/**
+	 * Busy, locked, I/O errors... and the transaction rolled back by maxTransactionMs.
+	 */
+	isInfraError( e: unknown ) {
+		const code = errorCode( e );
+
+		if( code === "ERR_SQLITE_ERROR" ) {
+			// the extended result code holds the primary one in its low byte
+			const primary = Number( ( e as { errcode?: unknown } ).errcode ) & 0xff;
+			return INFRA_ERRCODES.includes( primary );
+		}
+
+		return code === TRANSACTION_TIMEOUT_CODE;
+	},
+};

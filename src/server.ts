@@ -20,8 +20,11 @@
 //
 //   const config = Config.load( AppConfig );
 //   Logger.create( config.log );                                  // Logger.app, for z4js and the application
-//   const api = RouteGroup.guarded( "/api/v1", sessions.guard, access ).add( "/bed", bedEP );
+//   const api = RouteGroup.guarded( "/api/v1", auth ).add( "/bed", bedEP );
 //   await serve( { config, groups: [api], statics: [{ path: "/", folder: config.www }] } );
+//
+// serve refuses to start while a database that has models is not opened: its models
+// would fail at their first query.
 
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -32,12 +35,13 @@ import express from "express";
 import type { RequestHandler } from "express";
 import type { Config } from "./config";
 import { DEBUG_SETTING } from "./context";
+import { Database } from "./database";
 import type { RouteGroup } from "./endpoints";
 import { createErrorHandler, notFoundHandler } from "./http-handlers";
 import { Logger } from "./logger";
 import { checkFixedPath, routeKey } from "./paths";
 import { limitIp, RateLimiter } from "./ratelimit";
-import type { SessionUser } from "./session";
+import type { Session } from "./stores";
 import { defaultUploadFolder, UPLOAD_FOLDER } from "./uploads";
 import { createUpgradeHandler } from "./ws";
 
@@ -48,9 +52,8 @@ declare global {
 			id: string;
 			// logger whose lines carry the request id
 			log: Logger;
-			// the session of the request and its user, set by the guard (session.ts).
-			// stepUpUntil: end of the step-up, ms (0: none)
-			session?: { id: string, user: SessionUser, stepUpUntil: number };
+			// the session of the request and its user, set by the guard (auth.ts)
+			session?: Session;
 		}
 	}
 }
@@ -60,37 +63,58 @@ const CORS_METHODS = "GET, POST, PUT, PATCH, DELETE";
 const CORS_HEADERS = "Authorization, Content-Type";
 const CORS_MAX_AGE = "600";
 
+/**
+ * A folder served as is.
+ */
 export interface StaticFolder {
-	path: string;		// url path, "/" for the root
-	folder: string;		// absolute folder (read from the configuration)
+	path: string;	// url path, "/" for the root
+	folder: string;	// absolute folder (read from the configuration)
 }
 
+/**
+ * What serve assembles.
+ */
 export interface ServeOptions {
-	config: Config;
-	groups: readonly RouteGroup[];
-	// served without any control: index.html, no listing, dot files ignored
-	statics?: readonly StaticFolder[];
-	// SIGTERM and SIGINT stop the server cleanly (default true)
-	handleSignals?: boolean;
+	config: Config;						// the loaded configuration
+	groups: readonly RouteGroup[];		// the route groups, mounted in this order
+	statics?: readonly StaticFolder[];	// served without any control: index.html, no listing, dot files ignored
+	handleSignals?: boolean;			// SIGTERM and SIGINT stop the server cleanly (default true)
 	// called by close( ) once the HTTP requests are over: stops the rest (workers.stop...)
 	onStop?: ( ) => Promise<void>;
 }
 
+/**
+ * The server once listening.
+ */
 export interface RunningServer {
-	readonly server: Server;
-	// stops accepting connections, closes the WebSockets, lets the running requests
-	// end (config.server.shutdownMs at most, then cuts them)
+	readonly server: Server;	// the Node server
+
+	/**
+	 * Stops accepting connections, closes the WebSockets, lets the running requests end
+	 * (config.server.shutdownMs at most, then cuts them), then calls onStop.
+	 */
 	close( ): Promise<void>;
 }
 
+/**
+ * Assembles the HTTP(S) server from the configuration and the route groups, and
+ * starts listening.
+ */
 export async function serve( options: ServeOptions ): Promise<RunningServer> {
 	const { config, groups } = options;
 	const logger = Logger.app;
 	const { server: cfg } = config;
 	const tls = !!config.tls.cert;
 
+	// throws at startup on a route in two groups, or a database not opened
 	checkGroups( groups );
 
+	const unopened = Database.unopened( );
+	if( unopened.length > 0 ) {
+		throw new Error( `database not opened (database.open( connection ) before serve): ${unopened.join( ", " )}` );
+	}
+
+	// Express and the middlewares of every request
 	const app = express( );
 	app.disable( "x-powered-by" );
 	app.set( "trust proxy", cfg.trustProxy );
@@ -116,6 +140,7 @@ export async function serve( options: ServeOptions ): Promise<RunningServer> {
 		next( );
 	};
 
+	// the groups, then the static folders, then the answers of what is left
 	for( const group of groups ) {
 		app.use( group.prefix, apiLimit, noStore, group.toRouter( ) );
 		logger.info( "server.routes", {
@@ -132,6 +157,7 @@ export async function serve( options: ServeOptions ): Promise<RunningServer> {
 	app.use( notFoundHandler );
 	app.use( createErrorHandler( ) );
 
+	// the server, its timeouts and its WebSockets, then listening
 	const server = tls
 		? createHttpsServer( { cert: readFileSync( config.tls.cert ), key: config.tls.key }, app )
 		: createHttpServer( app );
@@ -151,8 +177,10 @@ export async function serve( options: ServeOptions ): Promise<RunningServer> {
 		} );
 	} );
 
-	logger.info( "server.started", { url: `${tls ? "https" : "http"}://${cfg.host}:${cfg.port}` } );
+	const scheme = tls ? "https" : "http";
+	logger.info( "server.started", { url: `${scheme}://${cfg.host}:${cfg.port}` } );
 
+	// the clean shutdown, once, on close( ) or on a signal
 	let closing: Promise<void> = null;
 
 	const close = ( ) => closing ??= new Promise<void>( resolve => {
@@ -187,8 +215,10 @@ export async function serve( options: ServeOptions ): Promise<RunningServer> {
 	return { server, close };
 }
 
-// a route declared in two groups would be served by the first one mounted only: an
-// unprotected group could hide a route of a guarded one. refused at startup
+/**
+ * Refuses a route declared in two groups: it would be served by the first one mounted
+ * only, and an unprotected group could hide a route of a guarded one.
+ */
 function checkGroups( groups: readonly RouteGroup[] ) {
 	const keys = new Set<string>( );
 
@@ -204,33 +234,39 @@ function checkGroups( groups: readonly RouteGroup[] ) {
 	}
 }
 
-// gives each request its id (generated here, never taken from the client: a log line
-// cannot be forged) and logs it once answered. the time runs until the answer is sent
-// ("finish"), so an async handler is measured whole; above slowMs, it is a warning.
-// "close" without "finish": the client left before the answer.
+/**
+ * Gives each request its id (generated here, never taken from the client: a log line
+ * cannot be forged) and logs it once answered. The time runs until the answer is sent
+ * ("finish"), so an async handler is measured whole; above slowMs, it is a warning.
+ * "close" without "finish": the client left before the answer.
+ */
 function requestLog( logger: Logger, slowMs: number ): RequestHandler {
 	return ( req, res, next ) => {
+		// its id, in its log lines and in the answer
 		req.id = randomBytes( 9 ).toString( "base64url" );
 		req.log = logger.child( req.id );
 		res.setHeader( "X-Request-Id", req.id );
 
-		const start = Date.now( );
 		// the full path, before the routers cut their prefix. no query string: it may hold a ticket
+		const start = Date.now( );
 		const data = { method: req.method, path: req.path };
 
+		// answered: a warning if too slow
 		res.once( "finish", ( ) => {
 			const ms = Date.now( ) - start;
 			const line = { ...data, status: res.statusCode, ms };
 
 			// res.locals.expectedSlow: slow by design (password hashing at login)
-			if( ms > slowMs && !res.locals.expectedSlow ) {
+			const tooSlow = ms > slowMs && !res.locals.expectedSlow;
+			if( tooSlow ) {
 				req.log.warn( "http.slow", line );
 			}
 			else {
 				req.log.info( "http.request", line );
 			}
-
 		} );
+
+		// closed before the answer: the client left
 
 		res.once( "close", ( ) => {
 			if( !res.writableFinished ) {
@@ -242,6 +278,9 @@ function requestLog( logger: Logger, slowMs: number ): RequestHandler {
 	};
 }
 
+/**
+ * The security headers of every answer: nosniff, and HSTS in TLS.
+ */
 function securityHeaders( tls: boolean ): RequestHandler {
 	return ( _req, res, next ) => {
 		res.setHeader( "X-Content-Type-Options", "nosniff" );
@@ -253,36 +292,45 @@ function securityHeaders( tls: boolean ): RequestHandler {
 	};
 }
 
-// API answers are never cached (static files are)
+/**
+ * API answers are never cached (static files are).
+ */
 const noStore: RequestHandler = ( _req, res, next ) => {
 	res.setHeader( "Cache-Control", "no-store" );
 	next( );
 };
 
-// an allowed origin gets the CORS headers, any other gets none and the browser blocks
-// the answer. no credentials: z4js has no cookie. no route answers OPTIONS: anything
-// but the preflight of an allowed origin is a plain 404 (Express would list the methods)
+/**
+ * CORS by allowed origins: an allowed origin gets the CORS headers, any other gets
+ * none and the browser blocks the answer. No credentials: z4js has no cookie. No route
+ * answers OPTIONS: anything but the preflight of an allowed origin is a plain 404
+ * (Express would list the methods).
+ */
 function cors( origins: readonly string[] ): RequestHandler {
 	const allowed = new Set( origins );
 
 	return ( req, res, next ) => {
 		res.vary( "Origin" );
 
+		// an origin not allowed: no header, and no preflight. returns: the next handler,
+		// or a 404 for OPTIONS
 		const origin = req.headers.origin;
-		if( !origin || !allowed.has( origin ) ) {
+		const isAllowed = !!origin && allowed.has( origin );
+		if( !isAllowed ) {
 			if( req.method === "OPTIONS" ) {
 				notFoundHandler( req, res, next );
 			}
 			else {
 				next( );
 			}
+
 			return;
 		}
 
 		res.setHeader( "Access-Control-Allow-Origin", origin );
 		res.setHeader( "Access-Control-Expose-Headers", "X-Request-Id" );
 
-		// preflight: answered here, the route itself is not called
+		// preflight: answered here and returns, the route itself is not called
 		if( req.method === "OPTIONS" ) {
 			res.setHeader( "Access-Control-Allow-Methods", CORS_METHODS );
 			res.setHeader( "Access-Control-Allow-Headers", CORS_HEADERS );

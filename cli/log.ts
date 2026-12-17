@@ -45,9 +45,15 @@ const COLORS: Record<string, string> = {
 const LEVELS = [...LOG_LEVELS.map( l => l.toUpperCase( ) ), SECURITY_LEVEL];
 const LINE_RE = new RegExp( `^(\\S+) (${LEVELS.join( "|" )}) (\\S+ \\S+)( .*)?$` );
 
-// level: lines below it are skipped (the security lines are always shown)
+/**
+ * Runs the log command until the end of the standard input. level (null: all): the
+ * lines below it are skipped, the security lines are always shown. Throws on an
+ * unknown level.
+ */
 export async function log( level: string ) {
-	if( level !== null && !( LOG_LEVELS as readonly string[] ).includes( level ) ) {
+	// the lowest level shown; throws on an unknown level
+	const isUnknownLevel = level !== null && !( LOG_LEVELS as readonly string[] ).includes( level );
+	if( isUnknownLevel ) {
 		throw new Error( `--level: one of ${LOG_LEVELS.join( ", " )}` );
 	}
 
@@ -55,18 +61,25 @@ export async function log( level: string ) {
 	const colored = !!process.stdout.isTTY && !process.env.NO_COLOR;
 
 	for await ( const line of createInterface( { input: process.stdin, crlfDelay: Infinity } ) ) {
+		// a log line below the level is skipped (never a security line)
 		const m = LINE_RE.exec( line );
-
-		if( m && m[2] !== SECURITY_LEVEL && LOG_LEVELS.indexOf( m[2].toLowerCase( ) as LogLevel ) < min ) {
+		const isHidden = !!m && m[2] !== SECURITY_LEVEL && LOG_LEVELS.indexOf( m[2].toLowerCase( ) as LogLevel ) < min;
+		if( isHidden ) {
 			continue;
 		}
 
-		process.stdout.write( ( m && colored ? colorize( m ) : line ) + "\n" );
+		// a log line colored when the output allows it, any other line as is
+		const text = m && colored ? colorize( m ) : line;
+		process.stdout.write( text + "\n" );
 	}
 }
 
-// date and json dimmed, level in its color, request id and event as they are
+/**
+ * The line colored: date and json dimmed, level in its color, request id and event as
+ * they are.
+ */
 function colorize( m: RegExpExecArray ): string {
 	const [, date, level, head, json] = m;
-	return `${DIM}${date}${RESET} ${COLORS[level]}${level}${RESET} ${head}${json ? DIM + json + RESET : ""}`;
+	const tail = json ? DIM + json + RESET : "";
+	return `${DIM}${date}${RESET} ${COLORS[level]}${level}${RESET} ${head}${tail}`;
 }

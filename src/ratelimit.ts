@@ -34,71 +34,113 @@ import { dropOldest } from "./tools";
 // keys followed by one limiter: above, the oldest are forgotten (bounds the memory)
 const MAX_KEYS = 10_000;
 
-// counts the hits of each key (an IP, a login...) over a fixed window, and refuses
-// them above the limit
-export class RateLimiter {
-	private readonly hits = new Map<string, { count: number, reset: number }>( );
+// the hits of one key in its current window
+interface Hits {
+	count: number;	// hits counted since the start of the window
+	reset: number;	// end of the window, ms (Date.now)
+}
 
+/**
+ * Counts the hits of each key (an IP, a login...) over a fixed window, and refuses
+ * them above the limit.
+ */
+export class RateLimiter {
+	private readonly _hits = new Map<string, Hits>( );	// by key, oldest first
+
+	/**
+	 * A limiter of max hits per key over windowMs. name is written in the log.
+	 */
 	constructor( readonly name: string, readonly max: number, readonly windowMs: number ) {
 	}
 
-	// counts one hit for the key: 0 if allowed, else the ms to wait
+	/**
+	 * Counts one hit for the key: 0 if allowed, else the ms to wait.
+	 */
 	hit( key: string ): number {
+		// the hits of the key in its window, if any
 		const now = Date.now( );
-		const entry = this.current( key, now );
+		const entry = this._current( key, now );
 
+		// a key in its window: one more hit, returns the wait above the limit
 		if( entry ) {
 			entry.count++;
-			return entry.count > this.max ? entry.reset - now : 0;
+			const isOver = entry.count > this.max;
+			return isOver ? entry.reset - now : 0;
 		}
 
-		this.makeRoom( now );
-		this.hits.set( key, { count: 1, reset: now + this.windowMs } );
-		return this.max < 1 ? this.windowMs : 0;
+		// a new key opens its window (the whole window to wait with a limit below 1)
+		this._makeRoom( now );
+		this._hits.set( key, { count: 1, reset: now + this.windowMs } );
+		const allowsNone = this.max < 1;
+		return allowsNone ? this.windowMs : 0;
 	}
 
-	// without counting: 0 if allowed, else the ms to wait
+	/**
+	 * Without counting: 0 if allowed, else the ms to wait.
+	 */
 	waitFor( key: string ): number {
 		const now = Date.now( );
-		const entry = this.current( key, now );
-		return entry && entry.count >= this.max ? entry.reset - now : 0;
+		const entry = this._current( key, now );
+		const isFull = entry && entry.count >= this.max;
+		return isFull ? entry.reset - now : 0;
 	}
 
-	// forgets the key (a successful login clears its failures)
+	/**
+	 * Forgets the key (a successful login clears its failures).
+	 */
 	reset( key: string ) {
-		this.hits.delete( key );
+		this._hits.delete( key );
 	}
 
-	// route filter keyed on the IP
-	readonly filter: Filter = ctx => limitIp( this, requestOf( ctx ) );
+	/**
+	 * Route filter keyed on the IP: throws a 429 HttpError above the limit.
+	 */
+	readonly filter: Filter = ctx => {
+		limitIp( this, requestOf( ctx ) );
+	};
 
-	private current( key: string, now: number ) {
-		const entry = this.hits.get( key );
-		if( entry && entry.reset <= now ) {
-			this.hits.delete( key );
+	/**
+	 * The hits of the key in its current window. None for an unknown key, nor once the
+	 * window is over (the key is then forgotten).
+	 */
+	private _current( key: string, now: number ) {
+		// returns null once the window is over, after forgetting the key
+		const entry = this._hits.get( key );
+		const isExpired = entry && entry.reset <= now;
+		if( isExpired ) {
+			this._hits.delete( key );
 			return null;
 		}
 
 		return entry;
 	}
 
-	// drops the expired keys, then the oldest ones (Map keeps the insertion order)
-	private makeRoom( now: number ) {
-		if( this.hits.size < MAX_KEYS ) {
+	/**
+	 * Makes room for a new key when the limiter is full: drops the expired keys, then the
+	 * oldest ones (Map keeps the insertion order).
+	 */
+	private _makeRoom( now: number ) {
+		// returns while there is room left
+		if( this._hits.size < MAX_KEYS ) {
 			return;
 		}
 
-		for( const [key, entry] of this.hits ) {
-			if( entry.reset <= now ) {
-				this.hits.delete( key );
+		// the expired keys first
+		for( const [key, entry] of this._hits ) {
+			const isExpired = entry.reset <= now;
+			if( isExpired ) {
+				this._hits.delete( key );
 			}
 		}
 
-		dropOldest( this.hits, MAX_KEYS );
+		// then the oldest ones, if still too many
+		dropOldest( this._hits, MAX_KEYS );
 	}
 }
 
-// counts one hit for the IP of the request: 429 above the limit
+/**
+ * Counts one hit for the IP of the request: throws a 429 HttpError above the limit.
+ */
 export function limitIp( limiter: RateLimiter, req: Request ) {
 	const wait = limiter.hit( req.ip ?? "?" );
 	if( wait ) {
@@ -106,9 +148,13 @@ export function limitIp( limiter: RateLimiter, req: Request ) {
 	}
 }
 
-// 429 with Retry-After: thrown, so the central error handler answers
+/**
+ * Throws a 429 HttpError with Retry-After (seconds), so the central error handler
+ * answers. Logged as http.ratelimited.
+ */
 export function refuse( req: Request, name: string, waitMs: number ): never {
-	req.res.setHeader( "Retry-After", String( Math.ceil( waitMs / 1000 ) ) );
+	const waitSeconds = Math.ceil( waitMs / 1000 );
+	req.res.setHeader( "Retry-After", String( waitSeconds ) );
 	req.log?.warn( "http.ratelimited", { limiter: name, ip: req.ip } );
 	throw new HttpError( 429 );
 }

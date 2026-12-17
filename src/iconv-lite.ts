@@ -60,8 +60,11 @@
 // 2. in the package.json of z4js, delete the export "./iconv-lite"
 // 3. delete this file, and its mentions in aicontext.md, README.md and CLAUDE.md
 
-// true if the charset is known (body-parser answers 415 otherwise)
+/**
+ * True if the charset is known (body-parser answers 415 otherwise).
+ */
 export function encodingExists( encoding: string ): boolean {
+	// returns false when TextDecoder refuses the charset
 	try {
 		new TextDecoder( encoding );
 		return true;
@@ -71,18 +74,34 @@ export function encodingExists( encoding: string ): boolean {
 	}
 }
 
-// the whole body at once
+/**
+ * Decodes the whole body at once.
+ */
 export function decode( buffer: Uint8Array, encoding: string ): string {
-	return new TextDecoder( encoding ).decode( buffer );
+	const decoder = new TextDecoder( encoding );
+	return decoder.decode( buffer );
 }
 
-// a decoder for a body read in chunks (raw-body): throws if the charset is unknown.
-// stream: true keeps a character cut between two chunks for the next one
+/**
+ * A decoder for a body read in chunks (raw-body). Throws if the charset is unknown.
+ */
 export function getDecoder( encoding: string ) {
 	const decoder = new TextDecoder( encoding );
 
 	return {
-		write: ( chunk: Uint8Array ): string => decoder.decode( chunk, { stream: true } ),
-		end: ( ): string => decoder.decode( ),
+		/**
+		 * Decodes a chunk. stream: true keeps a character cut between two chunks for
+		 * the next one.
+		 */
+		write( chunk: Uint8Array ): string {
+			return decoder.decode( chunk, { stream: true } );
+		},
+
+		/**
+		 * Ends the body: decodes what is left of a cut character.
+		 */
+		end( ): string {
+			return decoder.decode( );
+		},
 	};
 }

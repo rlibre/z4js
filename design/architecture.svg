@@ -1,0 +1,204 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1040" width="1200" height="1040" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+	<style>
+		.bg { fill: #ffffff; }
+		.band { fill: #f6f8fb; stroke: #d5dbe4; stroke-width: 1; }
+		.band-label { font-size: 11px; font-weight: 700; fill: #6b7a90; letter-spacing: 0.8px; }
+		.core { fill: #eaf1ff; stroke: #3a6fd8; stroke-width: 1.3; }
+		.iface { fill: #fff7e3; stroke: #c48a14; stroke-width: 1.3; stroke-dasharray: 6 3; }
+		.impl { fill: #ebf8ee; stroke: #2f8a4a; stroke-width: 1.3; }
+		.app { fill: #f4ecfb; stroke: #7a4bb0; stroke-width: 1.3; }
+		.drv { fill: #fdeee8; stroke: #c0573a; stroke-width: 1.3; }
+		.db { fill: #ffffff; stroke: #4a5568; stroke-width: 1.3; }
+		.title { font-size: 14px; font-weight: 700; fill: #1a202c; }
+		.sub { font-size: 11.5px; fill: #3f4a5a; }
+		.code { font-family: Consolas, Menlo, monospace; }
+		.arrow { stroke: #4a5568; stroke-width: 1.4; fill: none; marker-end: url(#head); }
+		.arrow-dash { stroke: #4a5568; stroke-width: 1.4; fill: none; stroke-dasharray: 5 3; marker-end: url(#head-open); }
+		.arrow-label { font-size: 11px; fill: #4a5568; font-style: italic; }
+		.heading { font-size: 18px; font-weight: 700; fill: #1a202c; }
+		.legend { font-size: 11px; fill: #3f4a5a; }
+	</style>
+	<defs>
+		<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+			<path d="M 0 0 L 10 5 L 0 10 z" fill="#4a5568"/>
+		</marker>
+		<marker id="head-open" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+			<path d="M 0 0 L 10 5 L 0 10 z" fill="#ffffff" stroke="#4a5568" stroke-width="1.2"/>
+		</marker>
+	</defs>
+
+	<rect class="bg" x="0" y="0" width="1200" height="1040"/>
+
+	<!-- heading and legend -->
+	<text class="heading" x="20" y="34">z4js: users, sessions, databases, drivers</text>
+	<rect class="core" x="560" y="22" width="14" height="14"/><text class="legend" x="580" y="33">z4js core</text>
+	<rect class="iface" x="650" y="22" width="14" height="14"/><text class="legend" x="670" y="33">interface</text>
+	<rect class="impl" x="740" y="22" width="14" height="14"/><text class="legend" x="760" y="33">z4js implementation</text>
+	<rect class="app" x="880" y="22" width="14" height="14"/><text class="legend" x="900" y="33">application</text>
+	<rect class="drv" x="980" y="22" width="14" height="14"/><text class="legend" x="1000" y="33">driver</text>
+	<line class="arrow-dash" x1="1060" y1="29" x2="1100" y2="29"/><text class="legend" x="1106" y="33">implements</text>
+
+	<!-- bands -->
+	<rect class="band" x="20" y="60" width="1160" height="110" rx="6"/>
+	<text class="band-label" x="34" y="78">APPLICATION</text>
+	<rect class="band" x="20" y="190" width="1160" height="96" rx="6"/>
+	<text class="band-label" x="34" y="208">ROUTES</text>
+	<rect class="band" x="20" y="306" width="1160" height="130" rx="6"/>
+	<text class="band-label" x="34" y="324">AUTH: SENSITIVE LOGIC</text>
+	<rect class="band" x="20" y="456" width="1160" height="96" rx="6"/>
+	<text class="band-label" x="34" y="474">PROVIDERS</text>
+	<rect class="band" x="20" y="572" width="1160" height="106" rx="6"/>
+	<text class="band-label" x="184" y="590">IMPLEMENTATIONS</text>
+	<rect class="band" x="20" y="698" width="1160" height="106" rx="6"/>
+	<text class="band-label" x="184" y="716">MODEL LAYER</text>
+	<rect class="band" x="20" y="824" width="1160" height="96" rx="6"/>
+	<text class="band-label" x="34" y="842">DRIVERS</text>
+	<rect class="band" x="20" y="940" width="1160" height="80" rx="6"/>
+	<text class="band-label" x="34" y="958">DATABASES</text>
+
+	<!-- application -->
+	<rect class="app" x="40" y="88" width="340" height="66" rx="5"/>
+	<text class="title code" x="52" y="110">main.ts</text>
+	<text class="sub" x="52" y="128">creates the connections, the stores and Auth</text>
+	<text class="sub" x="52" y="144">opens each Database: <tspan class="code">open( connection )</tspan></text>
+
+	<rect class="app" x="400" y="88" width="360" height="66" rx="5"/>
+	<text class="title" x="412" y="110">EndPoints · Channel</text>
+	<text class="sub" x="412" y="128">routes declared with need and filters</text>
+	<text class="sub" x="412" y="144">handlers read <tspan class="code">ctx.session.user</tspan> (Identity)</text>
+
+	<rect class="app" x="780" y="88" width="380" height="66" rx="5"/>
+	<text class="title" x="792" y="110">Application models (extend Model)</text>
+	<text class="sub" x="792" y="128">the only access to their data (<tspan class="code">this.db</tspan>)</text>
+	<text class="sub" x="792" y="144">may implement UserStore or SessionStore</text>
+
+	<!-- routes -->
+	<rect class="core" x="40" y="216" width="520" height="58" rx="5"/>
+	<text class="title code" x="52" y="237">RouteGroup</text>
+	<text class="sub code" x="52" y="254">guarded( prefix, auth ) · unprotected( prefix )</text>
+	<text class="sub" x="52" y="268">guard → need → filters → handler</text>
+
+	<rect class="core" x="600" y="216" width="560" height="58" rx="5"/>
+	<text class="title" x="612" y="237">Channel (WebSocket)</text>
+	<text class="sub" x="612" y="254">ticket POST behind the guard · socket bound to user + session for life</text>
+	<text class="sub" x="612" y="268">optional lease (<tspan class="code">leaseMinutes</tspan>) renewed by a message on the socket</text>
+
+	<!-- auth -->
+	<rect class="core" x="40" y="332" width="820" height="94" rx="5"/>
+	<text class="title code" x="52" y="354">Auth</text>
+	<text class="sub" x="52" y="373">guard: Bearer access token or z4k_ API key · rights = union of the rights of the groups of the Identity</text>
+	<text class="sub" x="52" y="391">login envelope: rate limits, failures, security log · step-up · token rotation and reuse detection</text>
+	<text class="sub" x="52" y="409">createKey · keysOf · revokeKey · setGroups (no escalation) · revokeUser · closes sockets at session end</text>
+
+	<rect class="core" x="880" y="332" width="280" height="94" rx="5"/>
+	<text class="title code" x="892" y="354">password.ts</text>
+	<text class="sub code" x="892" y="373">hashPassword( password )</text>
+	<text class="sub code" x="892" y="390">verifyPassword( password, stored )</text>
+	<text class="sub" x="904" y="405">stored null: same work, false</text>
+	<text class="sub code" x="892" y="420">needsRehash( stored )</text>
+
+	<!-- providers -->
+	<rect class="iface" x="120" y="480" width="440" height="62" rx="5"/>
+	<text class="title" x="132" y="501">«interface» <tspan class="code">UserStore</tspan></text>
+	<text class="sub code" x="132" y="519">get( id ) · verifyPassword( login, password )</text>
+	<text class="sub code" x="132" y="535">groups( ) · setGroups( userId, groupIds )?</text>
+
+	<rect class="iface" x="600" y="480" width="560" height="62" rx="5"/>
+	<text class="title" x="612" y="501">«interface» <tspan class="code">SessionStore</tspan></text>
+	<text class="sub code" x="612" y="519">insert · byAccess · byRefresh · rotate (conditional)</text>
+	<text class="sub" x="612" y="535"><tspan class="code">setStepUp · remove · ofUser · purge</tspan>: stores and finds, decides nothing</text>
+
+	<!-- implementations -->
+	<rect class="impl" x="40" y="598" width="260" height="66" rx="5"/>
+	<text class="title code" x="52" y="620">UserManager</text>
+	<text class="sub" x="52" y="638">tables z4_users, z4_groups</text>
+	<text class="sub" x="52" y="654">uses password.ts</text>
+
+	<rect class="app" x="320" y="598" width="280" height="66" rx="5"/>
+	<text class="title" x="332" y="620">Application store</text>
+	<text class="sub" x="332" y="638">its own Model on an existing table</text>
+	<text class="sub" x="332" y="654">or an LDAP bind (no setGroups)</text>
+
+	<rect class="impl" x="640" y="598" width="300" height="66" rx="5"/>
+	<text class="title code" x="652" y="620">SessionManager</text>
+	<text class="sub" x="652" y="638">table z4_sessions</text>
+	<text class="sub" x="652" y="654">sessions and API keys (permanent sessions)</text>
+
+	<rect class="impl" x="960" y="598" width="200" height="66" rx="5"/>
+	<text class="title code" x="972" y="620">SessionManager</text>
+	<text class="sub code" x="972" y="638">{ memory: true }</text>
+	<text class="sub" x="972" y="654">no database</text>
+
+	<!-- model layer -->
+	<rect class="core" x="40" y="724" width="560" height="66" rx="5"/>
+	<text class="title code" x="52" y="746">Database</text>
+	<text class="sub code" x="52" y="764">Database.main · new Database( name, { readOnly } )</text>
+	<text class="sub" x="52" y="780"><tspan class="code">open( )</tspan>: lock or read-only check → migrate → validate · <tspan class="code">transaction( )</tspan> · z4_versions</text>
+
+	<rect class="core" x="620" y="724" width="540" height="66" rx="5"/>
+	<text class="title code" x="632" y="746">Model</text>
+	<text class="sub code" x="632" y="764">super( name, { priority, database } )</text>
+	<text class="sub" x="632" y="780"><tspan class="code">this.db</tspan>: transaction of its database, else its connection · <tspan class="code">this.dialect</tspan></text>
+
+	<!-- drivers -->
+	<rect class="drv" x="40" y="848" width="360" height="58" rx="5"/>
+	<text class="title code" x="52" y="870">@r-libre/z4js/sqlite</text>
+	<text class="sub" x="52" y="890">node:sqlite, attaches its Dialect</text>
+
+	<rect class="drv" x="420" y="848" width="360" height="58" rx="5"/>
+	<text class="title code" x="432" y="870">@r-libre/z4js/postgresql</text>
+	<text class="sub" x="432" y="890">postgres.js connection, marked with its Dialect</text>
+
+	<rect class="drv" x="800" y="848" width="360" height="58" rx="5"/>
+	<text class="title code" x="812" y="870">@r-libre/z4js/mysql</text>
+	<text class="sub" x="812" y="890">own client (planned), attaches its Dialect</text>
+
+	<!-- databases -->
+	<rect class="db" x="40" y="964" width="360" height="44" rx="5"/>
+	<text class="title" x="220" y="991" text-anchor="middle">SQLite file</text>
+	<rect class="db" x="420" y="964" width="360" height="44" rx="5"/>
+	<text class="title" x="600" y="991" text-anchor="middle">PostgreSQL</text>
+	<rect class="db" x="800" y="964" width="360" height="44" rx="5"/>
+	<text class="title" x="980" y="991" text-anchor="middle">MariaDB / MySQL</text>
+
+	<!-- arrows: application to routes -->
+	<line class="arrow" x1="480" y1="154" x2="480" y2="214"/>
+	<text class="arrow-label" x="488" y="186">mounted in</text>
+	<line class="arrow" x1="700" y1="154" x2="700" y2="214"/>
+	<text class="arrow-label" x="708" y="186">mounted in</text>
+
+	<!-- routes to auth -->
+	<line class="arrow" x1="300" y1="274" x2="300" y2="330"/>
+	<text class="arrow-label" x="308" y="298">guard · need</text>
+	<line class="arrow" x1="760" y1="274" x2="760" y2="330"/>
+	<text class="arrow-label" x="768" y="298">tickets · lease · hasRight</text>
+
+	<!-- auth to providers -->
+	<line class="arrow" x1="300" y1="426" x2="300" y2="478"/>
+	<text class="arrow-label" x="308" y="450">users</text>
+	<line class="arrow" x1="760" y1="426" x2="760" y2="478"/>
+	<text class="arrow-label" x="768" y="450">sessions</text>
+
+	<!-- implementations implement the interfaces -->
+	<line class="arrow-dash" x1="170" y1="598" x2="170" y2="544"/>
+	<line class="arrow-dash" x1="470" y1="598" x2="470" y2="544"/>
+	<line class="arrow-dash" x1="790" y1="598" x2="790" y2="544"/>
+	<line class="arrow-dash" x1="1060" y1="598" x2="1060" y2="544"/>
+
+	<!-- implementations are models of a database -->
+	<line class="arrow" x1="170" y1="664" x2="170" y2="722"/>
+	<line class="arrow" x1="470" y1="664" x2="470" y2="722"/>
+	<line class="arrow" x1="790" y1="664" x2="790" y2="722"/>
+	<text class="arrow-label" x="798" y="694">models</text>
+
+	<!-- database to drivers: the connection carries its dialect -->
+	<line class="arrow" x1="220" y1="790" x2="220" y2="846"/>
+	<line class="arrow" x1="500" y1="790" x2="598" y2="846"/>
+	<line class="arrow" x1="590" y1="790" x2="978" y2="846"/>
+	<text class="arrow-label" x="228" y="818">connection + Dialect</text>
+
+	<!-- drivers to databases -->
+	<line class="arrow" x1="220" y1="906" x2="220" y2="962"/>
+	<line class="arrow" x1="600" y1="906" x2="600" y2="962"/>
+	<line class="arrow" x1="980" y1="906" x2="980" y2="962"/>
+</svg>

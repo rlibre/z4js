@@ -17,6 +17,9 @@
 // esbuild is loaded on demand, by the build and dev commands only: a static import
 // would be hoisted to the top of the bundle, and apidoc or log would load it for nothing
 
+/**
+ * Loads the esbuild module.
+ */
 export function loadEsbuild( ) {
 	return import( "esbuild" );
 }

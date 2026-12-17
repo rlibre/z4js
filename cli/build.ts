@@ -29,7 +29,13 @@ import { isBuildFailure, printBuildError } from "./diagnostics";
 import { loadEsbuild } from "./esbuild";
 import { info, success } from "./print";
 
+/**
+ * Runs the build command: argv are the arguments after "build", root the folder of the
+ * project. Throws on an invalid argument or configuration; a failed build sets the exit
+ * code to 1.
+ */
 export async function build( argv: string[] = [], root = process.cwd( ) ) {
+	// the options; throws on an unknown option or an extra argument
 	const { values, positionals } = parseArgs( {
 		args: argv,
 		options: {
@@ -44,23 +50,28 @@ export async function build( argv: string[] = [], root = process.cwd( ) ) {
 		throw new Error( `Unexpected argument: ${positionals[0]}` );
 	}
 
+	// the configuration, given or the default one; throws if it is missing or invalid
 	const configArg = values.config ? expandEnv( values.config ) : DEFAULT_CONFIG_FILE;
-	const config = loadConfig( root, configArg, process.env, { explicit: values.config !== undefined } );
+	const isExplicit = values.config !== undefined;
+	const config = loadConfig( root, configArg, process.env, { explicit: isExplicit } );
 	const mode = values.debug ? "debug" : "production";
 
 	info( "mode", mode );
 	info( "config", config.configFile );
 	info( "outdir", config.outdir );
 
+	// an empty output folder
 	await rm( config.outdir, { recursive: true, force: true } );
 	await mkdir( config.outdir, { recursive: true } );
 
+	// the build, timed
 	const esbuild = await loadEsbuild( );
 	const started = performance.now( );
 
 	try {
 		await esbuild.build( createBuildOptions( config, mode ) );
-		success( "built", `${Math.round( performance.now( ) - started )}ms` );
+		const elapsedMs = Math.round( performance.now( ) - started );
+		success( "built", `${elapsedMs}ms` );
 	}
 	catch( error ) {
 		// the diagnostics of esbuild are already written by diagnosticsPlugin: only

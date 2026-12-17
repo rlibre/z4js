@@ -7,12 +7,17 @@
 
 ## Overview
 
-z4js is a TypeScript backend framework for Node. Express 5, Postgres (postgres.js) or SQLite (`node:sqlite`), WebSockets (`ws`). Its UI counterpart is x4js.
+z4js is a TypeScript backend framework for Node (24.10 or later). Express 5, Postgres (postgres.js), SQLite (`node:sqlite`) or MySQL / MariaDB (a client of z4js, no dependency), WebSockets (`ws`). Its UI counterpart is x4js.
 
 ```ts
-import { ... } from "@r-libre/z4js"           // src/index.ts: everything
-import { Shape } from "@r-libre/z4js/shape" // src/shared/shape.ts: also usable in a browser
+import { ... } from "@r-libre/z4js"                     // src/index.ts: everything but the drivers
+import database from "@r-libre/z4js/sqlite"           // src/sqlite.ts: the SQLite driver (default export)
+import database from "@r-libre/z4js/postgresql"       // src/postgresql.ts: the Postgres driver (default export)
+import database from "@r-libre/z4js/mysql"            // src/mysql.ts: the MySQL / MariaDB driver (default export)
+import { Shape } from "@r-libre/z4js/shape"           // src/shared/shape.ts: also usable in a browser
 ```
+
+The drivers have their own paths: a bundle embeds only the one imported. Their default export is the only default export of z4js: changing database changes only the path.
 
 - Sources are published as TypeScript, as is. The application bundles them with `z4js build` (esbuild).
 - `strictNullChecks` is off: an object may be null implicitly. Types never say `| null` or `| undefined`.
@@ -28,10 +33,9 @@ import { Shape } from "@r-libre/z4js/shape" // src/shared/shape.ts: also usable 
 ```
 Config.load            read and check the configuration file (--config=<file>)
 Logger / SecurityLog   destinations
-sql                    the database connection (sqlite( ) or postgres( ))
-Access, Sessions       they register the models they need (groups, users, sessions)
-Model.updateAll        every model migrated in one transaction
-Model.validateAll      refuses to start on a mismatch
+sql                    the database connection, made by a driver of z4js (database( ... ))
+stores, Auth           UserManager / SessionManager (models: created before open), then new Auth( { config, users, sessions } )
+Database.main.open     lock of the single instance, every model migrated in one transaction, validated
 Workers.start          background threads
 RouteGroup             guarded / unprotected groups of end points and channels
 serve                  the HTTP(S) server, WebSockets, statics, clean stop
@@ -47,12 +51,12 @@ EndPoints                   notes HTTP routes (handler, need, filters)
 Ctx                         context of one request: reads its values, sends the answer
 Channel                     notes WebSocket endpoints
 RouteGroup                  a prefix, its end points and channels, guarded or unprotected
-Model                       migration and validation of one part of the database
-  ├── GroupsModel           groups: id, name, rights
-  ├── UsersModel            users: id, login, grps, password
-  └── SessionsModel         sessions
-Access                      users, groups, rights: userHasAccess
-Sessions                    tokens, guard, /login /refresh /logout /stepup, step-up filter
+Database                    a database: its models, its connection, its transactions (Database.main)
+Model                       migration and validation of one part of a database, and its queries
+  └── UserManager           a UserStore: tables z4_users, z4_groups, administration (addGroup, addUser, setPassword)
+Auth                        tokens, guard, /login /refresh /logout /stepup, step-up filter, rights (hasRight, setGroups)
+UserStore / SessionStore    the providers of Auth: they store and find, Auth decides
+SessionManager              a SessionStore: table z4_sessions, or in memory
 RateLimiter                 fixed window counter per key, route filter
 Worker / Workers            background threads (worker side / main side)
 Tasks / Progress            progress of the long tasks of the workers, sent to the clients by WebSocket
@@ -85,7 +89,7 @@ class Config {
     shutdownMs: number          // 10 000
     cors: string[]              // allowed origins, none by default
   }
-  readonly session: { accessMinutes: number /*15*/, refreshMinutes: number /*60*/, maxPerUser: number /*10*/, stepUpMinutes: number /*5*/ }
+  readonly session: { accessMinutes: number /*15*/, refreshMinutes: number /*60*/, maxPerUser: number /*10*/, maxKeysPerUser: number /*10, 0: no key*/, stepUpMinutes: number /*5*/ }
   readonly rateLimit: { loginPerMinute: number /*10*/, loginFailures: number /*10*/, loginFailureMinutes: number /*15*/, refreshPerMinute: number /*30*/, apiPerMinute: number /*300, 0 = none*/ }
   readonly tls: { cert: string, key: string }    // mandatory outside the loopback address
   readonly log: { level: LogLevel, file: string }  // file null = stdout, ${date} accepted
@@ -132,7 +136,7 @@ type Handler = (ctx: Ctx<any>) => unknown                 // may be async
 type Need = string | readonly string[] | ((ctx: Ctx<any>) => boolean | Promise<boolean>)   // null: no right
 type Filter = (ctx: Ctx<any>) => unknown                  // may be async, refuses by throwing an HttpError, never answers (throws)
 interface RouteOptions {
-  need: Need                            // REQUIRED. right(s) checked by the Access of the group (all of them), a function (false: 403), or null (no right)
+  need: Need                            // REQUIRED. right(s) checked by the Auth of the group (all of them), a function (false: 403), or null (no right)
   filter?: Filter | readonly Filter[]   // run after need, before the handler
 }
 
@@ -159,11 +163,10 @@ The only thing a handler receives. Express `req` and `res` are not reachable.
 
 ```ts
 interface Binary { }                                // marker: binary answer
-type RequestSession = Readonly<{ id: string; user: SessionUser; stepUpUntil: number }>
 
 class Ctx<T = unknown> {                            // T: type of the JSON answer (Ctx alone: not typed)
   // request
-  get session(): RequestSession                     // set by the guard, null in an unprotected group
+  get session(): Readonly<Session>                  // set by the guard, null in an unprotected group (see Auth)
   get ip(): string                                  // follows X-Forwarded-For only with trustProxy
   get rawBody(): unknown                            // decoded JSON body (the text fields after filesOf)
   header(name: string): string
@@ -267,7 +270,7 @@ async on_import( ctx: Ctx<{ id: string }> ) {
 ```ts
 class RouteGroup {
   readonly prefix: string
-  static guarded(prefix: string, guard: RequestHandler, access: Access): RouteGroup   // every route behind the guard; access checks the needs
+  static guarded(prefix: string, auth: Auth): RouteGroup              // every route behind auth.guard; auth checks the needs
   static unprotected(prefix: string): RouteGroup                      // no control at all
   add(path: string, target: EndPoints | Channel): this         // "/" = the prefix itself
   list(): RouteInfo[]                                                 // whole exposed surface
@@ -297,7 +300,9 @@ interface ServeOptions {
 interface RunningServer { readonly server: Server; close(): Promise<void> }
 ```
 
-Express `Request` gains (internal to z4js, see `Ctx`): `id: string`, `log: Logger` (child logger carrying the request id), `session?: { id: string; user: SessionUser; stepUpUntil: number }` (set by the guard).
+Refuses to start on a route declared in two groups, or while a database that has models is not opened.
+
+Express `Request` gains (internal to z4js, see `Ctx`): `id: string`, `log: Logger` (child logger carrying the request id), `session?: Session` (set by the guard).
 
 What `serve` does: HTTPS if `tls.cert`, `trust proxy` from the config, no `X-Powered-By`, strict `express.json` limited to `bodyLimit`, timeouts, `nosniff` everywhere, HSTS under TLS, `no-store` on the groups, CORS by whitelist without credentials, `X-Request-Id`, one log line per request once answered (`http.request`, `http.slow`, `http.aborted`), global API rate limit, 404 and error handlers, WebSocket upgrades, clean stop.
 
@@ -326,7 +331,11 @@ interface WSHandler {
   onMessage: WSMessageHandler
   onClose?(socket: WSocket, code: number): unknown
 }
-interface WSOptions { need: Need; maxPayload?: number }   // need required, as for an HTTP route
+interface WSOptions {
+  need: Need                   // required, as for an HTTP route
+  maxPayload?: number          // bytes, 64 KB by default
+  leaseMinutes?: number        // > 0 (a fraction is accepted): the socket must be renewed within it
+}
 
 class Channel {
   get routes(): readonly WSRouteDef[]
@@ -335,8 +344,9 @@ class Channel {
 
 class WSocket {
   readonly path: string
-  readonly user: any            // the user of the ticket (guarded group), else null
+  get user(): Identity          // the user of its session (guarded group), else null; a snapshot, refreshed by each renewal
   get isOpen(): boolean
+  hasRight(right: string): Promise<boolean>   // the check of Auth now (cache 5 s); false without user
   send(data: unknown): void     // strings and buffers as is, anything else as JSON
   close(code?: number, reason?: string): void
 }
@@ -350,80 +360,116 @@ class WSData {
 ```
 
 - Paths have no parameter. Handlers are bound to the channel.
-- Guarded group: the client `POST`s on the endpoint path (with `Authorization`) and receives `{ ticket }`, then opens `ws(s)://host/path?ticket=...` within one second. The ticket is one-time, bound to the endpoint and the user.
-- Every endpoint declares `need` (required, `null` for no right). In a guarded group it is checked by the ticket `POST` (no right: 403, no ticket, no socket); in an unprotected group only `null` is accepted. Rights are checked at the opening only.
+- Guarded group: the client `POST`s on the endpoint path (with `Authorization`) and receives `{ ticket }` (`{ ticket, renewIn }` with a lease), then opens `ws(s)://host/path?ticket=...` within one second. The ticket is one-time, bound to the endpoint and the session. A refused ticket: 401 and `auth.ticket.refused`.
+- Every endpoint declares `need` (required, `null` for no right). In a guarded group it is checked by the ticket `POST` (no right: 403, no ticket, no socket); in an unprotected group only `null` is accepted.
+- A socket keeps its user and its session for life. The end of the session closes it with 1008 `"session ended"`: logout, `revokeUser`, reused refresh token, eviction, `revokeKey`, and the expiry of the session (its refresh expiry, pushed back by each refresh; the expiry of a key).
+- Without lease, the rights are checked at the opening only: a removed right applies to an open socket only through `socket.hasRight` at send time. Decide with `socket.hasRight`, not with `socket.user.groups`.
+- Lease (`leaseMinutes`): `renewIn` is half the lease, in seconds. The client renews by sending the text `"\0z4:renew <token>"` (current access token of the session, or the API key), typically at each refresh. z4js checks the same session, the identity and the rights of the need (a need function at the opening only), refreshes `socket.user`, extends the lease; refused: 1008 `"renewal refused"` and `auth.lease.refused`. No renewal in time: 1008 `"lease expired"`.
+- Text messages starting with `\0` are reserved to z4js and never reach `onMessage`; an unknown one closes with 1008 `"invalid control message"`. Binary messages are never inspected.
+- No filter nor step-up on messages: sensitive actions go through HTTP. Disabling an account: `auth.revokeUser` (immediate close).
 - Messages of one socket are processed one at a time, in order (above 100 waiting: close 1008). A handler error closes with 1011 and is logged. Ping every 30 s.
 
 ---
 
-## `Model` (`src/model.ts`)
+## `Database` (`src/database.ts`), `Model` (`src/model.ts`)
 
 ```ts
 interface Db { <T extends readonly object[] = Record<string, any>[]>(strings: TemplateStringsArray, ...values: any[]): PromiseLike<T> }
-interface DbTx extends Db { savepoint<R>(fn: (db: DbTx) => Promise<R>): Promise<unknown> }
-interface DbRoot extends Db { begin<R>(fn: (db: DbTx) => Promise<R>): Promise<unknown> }
+interface DbTransaction extends Db { savepoint<R>(fn: (db: DbTransaction) => Promise<R>): Promise<unknown> }
+interface DbRoot extends Db { begin<R>(fn: (db: DbTransaction) => Promise<R>): Promise<unknown> }
+
+class Database {
+  static get main(): Database             // the database of a model that names no other
+  constructor(name: string, options?: DatabaseOptions)   // unique name; declared at import, like a model
+  readonly name: string
+  readonly readOnly: boolean
+  get dialect(): Dialect                  // throws before open (or check)
+
+  open(connection: DbRoot, options?: MigrateOptions): Promise<void>     // once: lock or read-only check, migration, validation
+  check(connection: DbRoot, options?: MigrateOptions): Promise<MigrateFailure>   // dry run, rolled back; null if all pass
+  transaction<R>(fn: () => Promise<R>): Promise<R>   // every query of its models made from fn belongs to it; nested: a savepoint
+}
+interface DatabaseOptions { readOnly?: boolean }   // no migration, no versions table, no lock; open checks the connection cannot write
 
 class Model<D extends Db = Db> {               // D: type of this.db (SqliteDb: the connection or a transaction)
-  readonly modelName: string
-  readonly priority: number               // lower migrates first
-  constructor(modelName: string, priority?: number)
-
-  static ensure<M extends Model<any>>(modelName: string, cls: new () => M): M   // the registered one (must be a cls), else a new cls
-  static transaction<R>(fn: () => Promise<R>): Promise<R>   // every query made from fn belongs to it; nested: a savepoint
-  static updateAll(sql: DbRoot, options?: MigrateOptions): Promise<void>
-  static checkAll(sql: DbRoot, options?: MigrateOptions): Promise<MigrateFailure>   // dry run, rolled back
-  static validateAll(sql: Db): Promise<void>
+  readonly modelName: string               // unique in its database
+  readonly priority: number                // lower migrates first, 100 by default
+  readonly database: Database
+  constructor(modelName: string, options?: ModelOptions)
+  static ensure<M extends Model<any>>(modelName: string, cls: new () => M): M   // the registered one in Database.main (must be a cls), else a new cls
 
   onMigrate(db: Db, version: number): Promise<number>   // stored version (0 the first time) -> new one, never lower
   onValidate(db: Db): Promise<void>                     // throw on a mismatch
 
-  protected get db(): D                   // the transaction in progress, else the connection given to updateAll (throws before)
+  protected get db(): D                   // the transaction in progress of its database, else its connection (throws before open)
+  protected get dialect(): Dialect        // the dialect of its database
   protected hasTable(db: Db, table: string): Promise<boolean>
   protected hasField(db: Db, table: string, field: string): Promise<boolean>
   protected fieldType(db: Db, table: string, field: string): Promise<string>
   protected hasIndex(db: Db, table: string, index: string): Promise<boolean>
 }
+interface ModelOptions { priority?: number; database?: Database }
 
 interface MigrateOptions { lockTimeout?: string; maxTransactionMs?: number }
 interface MigrateFailure { model: string; priority: number; error: unknown }
 class MigrationError extends Error { readonly model: string; readonly priority: number }
-function isInfraError(e: unknown): boolean
+
+interface Dialect {                           // carried by the connection of each driver, read by open
+  readonly name: string                       // "sqlite", "postgresql", "mysql"
+  readonly defaultSchema: string
+  readonly transactionalDdl: boolean          // false: check is refused
+  isReadOnly(connection: DbRoot): Promise<boolean>
+  lockInstance(connection: DbRoot): Promise<void>
+  beginMigration<R>(connection: DbRoot, fn: (db: DbTransaction) => Promise<R>, maxTransactionMs: number): Promise<unknown>
+  setLockTimeout(db: Db, timeout: string): Promise<void>
+  tableExists(db: Db, schema: string, name: string): Promise<boolean>
+  fieldExists(db: Db, schema: string, name: string, field: string): Promise<boolean>
+  fieldType(db: Db, schema: string, name: string, field: string): Promise<string>
+  indexExists(db: Db, schema: string, name: string, index: string): Promise<boolean>
+  writeVersion(db: Db, model: string, version: number): Promise<void>
+  isInfraError(e: unknown): boolean           // connection, lock, timeout: no verdict in a dry run
+}
 ```
 
-- Every model migrates in one transaction. Versions are stored in the table `__versions`.
-- Single instance: z4js keeps state in memory (sessions, rate limits, tickets, tasks, mutexes). With Postgres, `updateAll` first takes an advisory lock (keys: a z4js constant and the hash of `current_schema( )`) on a connection reserved for the life of the process (`sql.reserve( )`, postgres.js 3.4+): a second instance on the same schema fails to start ("another instance of the application uses this database"). Released when the process ends, even on a crash. `checkAll` does not take it.
+- `open` refuses a connection not made by a driver of z4js, a connection already given to another database, a second call.
+- Every model of a database migrates in one transaction. Versions are stored in the table `z4_versions` of each database that migrates (an older `__versions` is renamed).
+- Single instance: z4js keeps state in memory (sessions, rate limits, tickets, tasks, mutexes). `open` takes a lock per database: Postgres, an advisory lock (keys: a z4js constant and the hash of `current_schema( )`) on a connection reserved for the life of the process; MySQL, `GET_LOCK` named after the database, on a connection reserved for the life of the process; SQLite, the `exclusive` option of the connection. A second instance fails to start. `check` takes no lock.
+- Read-only database: its models define no `onMigrate` (refused at their creation) and check in `onValidate` what they need; its connection must be read-only (`readOnly` option of the driver). With Postgres it is only `default_transaction_read_only`, with MySQL `set session transaction read only`: the real guarantee is an account without write grants.
+- A transaction covers its own database only: a model of another database called inside works on its own database, outside of it. This copies a database into another one: the source is opened first (read-only), then the migration of a model of the target reads it through its models.
+- `serve` refuses to start while a database that has models is not opened.
 - `onMigrate` runs at every start and inspects the real state of the database (`hasTable`, `hasField`...). No numbered migration files.
-- Models are global instances created at the import of their file. A model created after `Model.updateAll` throws.
-- Nothing started in a `Model.transaction` may outlive it (promise not awaited, timer): `this.db` refuses it with a clear error.
-- A model is the only access to its data: its queries are its methods (`this.db`), the end points, channels and workers import the model and call them. No SQL anywhere else, no `sql.begin` anywhere: transactions are opened with `Model.transaction`, and the models see them without any parameter. During `onMigrate`, `this.db` is the migration transaction (same as its `db` parameter).
+- Models are global instances created at the import of their file. A model created after the open of its database throws.
+- Nothing started in a transaction may outlive it (promise not awaited, timer): `this.db` refuses it with a clear error.
+- A model is the only access to its data: its queries are its methods (`this.db`), the end points, channels and workers import the model and call them. No SQL anywhere else, no `sql.begin` anywhere: transactions are opened with `database.transaction`, and the models see them without any parameter. During `onMigrate`, `this.db` is the migration transaction (same as its `db` parameter).
 - Initial data (demo accounts, reference rows) is written by a model in its `onMigrate`, never by the main.
-- Built-in priorities: `GroupsModel` 10, `UsersModel` 20, `SessionsModel` 30 (application models after them).
+- Built-in priorities: `UserManager` 10, `SessionManager` 30 (application models after them).
 
 ---
 
-## SQLite (`src/sqlite.ts`)
+## SQLite (`@r-libre/z4js/sqlite`, `src/sqlite.ts`)
 
 Same style as postgres.js. Values are always bound, never written into the SQL text.
 
 ```ts
-function sqlite(path: string, options?: SqliteOptions): SqliteSql
+export default function sqlite(path: string, options?: SqliteOptions): SqliteSql   // the connection, carrying the SQLite dialect
 interface SqliteOptions { readOnly?: boolean; busyTimeout?: number; cacheSize?: number /*100*/; maxTransactionMs?: number /*30 000, 0 = none*/; exclusive?: boolean }
 // exclusive: the only connection to the file (single instance): its lock is taken at the opening and held until end( ).
 // a second instance fails to open, any other connection (SQL editor, a worker) fails. typically { exclusive: !config.debug }
+// cacheSize: prepared statements kept; a change of the schema (migration, rollback, another connection) is followed:
+// the next run of a cached statement reads its columns and their conversions again
 
 interface SqliteDb {                               // the connection or a transaction: what a model sees (Model<SqliteDb>)
   <T extends readonly object[] = Row[]>(strings: TemplateStringsArray, ...values: unknown[]): Query<T>
   (value: unknown, ...columns: string[]): Helper     // identifier, in ( ), insert / update / select lists
 }
 interface SqliteSql extends SqliteDb {
-  begin<R>(fn: (tx: SqliteTx) => R | Promise<R>, options?: BeginOptions): Promise<R>
+  begin<R>(fn: (tx: SqliteTransaction) => R | Promise<R>, options?: BeginOptions): Promise<R>
   end(): Promise<void>
 }
-interface SqliteTx extends SqliteDb { savepoint<R>(fn: (tx: SqliteTx) => R | Promise<R>): Promise<R> }
+interface SqliteTransaction extends SqliteDb { savepoint<R>(fn: (tx: SqliteTransaction) => R | Promise<R>): Promise<R> }
 
 type Result<T> = T & { count: number; lastInsertRowid: number | bigint }
-const TX_TIMEOUT_CODE = "SQLITE_TX_TIMEOUT"
-function isSqlite(db: unknown): db is SqliteSql | SqliteTx
+const TRANSACTION_TIMEOUT_CODE = "SQLITE_TX_TIMEOUT"
 ```
 
 ```ts
@@ -434,68 +480,123 @@ await sql`update notes set ${sql( changes, "title", "text" )} where id = ${id}`
 await sql`select * from notes where id in ${sql( ids )}`
 await sql`select ${sql( ["id", "title"] )} from ${sql( "notes" )}`   // a string is an identifier
 const { count } = await sql`delete from notes where id = ${id}`
-await sql.begin( async tx => { await tx`...`; await tx.savepoint( async sp => { ... } ) } )   // used by Model.transaction
+await sql.begin( async tx => { await tx`...`; await tx.savepoint( async sp => { ... } ) } )   // used by database.transaction
 ```
 
-These calls are written in the methods of the models, on `this.db`. An application opens its transactions with `Model.transaction`, never with `sql.begin`.
+These calls are written in the methods of the models, on `this.db`. An application opens its transactions with `database.transaction`, never with `sql.begin`.
 
 - One connection: queries made outside a running transaction wait (FIFO). Using the root `sql` inside a transaction throws instead of blocking.
 - Written: boolean → 0/1, Date → ISO text, object/array → JSON. Read back by declared column type (`boolean`, `date`/`datetime`/`timestamp`, `json`). Integers beyond `Number.MAX_SAFE_INTEGER` are refused.
 - Not provided: `unsafe`, `listen`/`notify`, cursors.
 
-Postgres: use postgres.js directly; its `sql` fits `Db` / `DbRoot`.
-
 ---
 
-## `Access` (`src/access.ts`)
+## Postgres (`@r-libre/z4js/postgresql`, `src/postgresql.ts`)
 
 ```ts
-type UserRef = string | { id: string }
-
-class Access {
-  constructor()                                        // registers GroupsModel and UsersModel (reads its data through them)
-  readonly userHasAccess: (user: UserRef, right: string) => Promise<boolean>
-  readonly ungrantableGroups: (actor: UserRef, groupIds: readonly string[]) => Promise<string[]>  // groups the actor cannot give
-}
+export default function postgresql(url: string, options?: PostgresqlOptions): postgres.Sql   // the real sql of postgres.js, carrying the Postgres dialect
+interface PostgresqlOptions extends postgres.Options<{}> { readOnly?: boolean }   // readOnly: default_transaction_read_only
 ```
 
-- Rights are `"resource/action"`. Granted by the same right, by `"resource/*"`, or by `"*"`. The joker is accepted at the end only.
-- Rights are cached 5 s per user (1000 users at most). Refusals go to the SecurityLog (`auth.forbidden`).
-- The `Access` is given to the guarded groups, which check the `need` of their routes with it.
-- Refusals carry the request id (hidden by the guard on the user object of the request).
+- `postgres` (postgres.js 3.4+) is an optional peer dependency: an application that imports this path installs it.
+- Everything of postgres.js stays available (templates, `listen` / `notify`, cursors): the connection is the object postgres.js returns.
+- Imposed, checked at creation on the settings postgres.js computed (options, URL, environment), before any connection: the session is in UTC; TLS is required outside a loopback address (127.0.0.1, ::1; a name such as `localhost` is not one) or a Unix socket; whenever TLS is used, it is verified: `ssl: true`, `"verify-full"` or an object of TLS options (`{ ca }`) are accepted; `"require"`, `"allow"`, `"prefer"`, `rejectUnauthorized: false` or `checkServerIdentity` are refused.
 
 ---
 
-## `Sessions` (`src/session.ts`)
+## MySQL / MariaDB (`@r-libre/z4js/mysql`, `src/mysql.ts`)
+
+A client of z4js (`src/mysql/`, no dependency), in the same tagged template style as the SQLite driver (`sql-template.ts`), identifiers between backticks. One client and one dialect for both servers. Minimum versions: MySQL 8.4, MariaDB 10.11.
 
 ```ts
-class Sessions {
-  constructor(settings: SessionSettings, options: SessionOptions)   // registers UsersModel and SessionsModel (reads its data through them)
-  readonly endPoints: EndPoints            // /login /refresh /logout /stepup: mount in an unprotected group
-  readonly guard: RequestHandler             // group guard: sets the session of the request (ctx.session) or answers 401
-  static readonly stepUp: Filter             // route filter (Sessions.stepUp): 403 "step-up required" without recent confirmation
+export default function mysql(url: string, options?: MysqlOptions): MysqlSql   // a pool (no connection before the first query), carrying the MySQL dialect
+// url: "mysql://user@host:port/database", nothing else (port 3306 by default)
+interface MysqlOptions {
+  password?: string           // from a secret of the configuration; never in the URL (refused there)
+  max?: number                // connections of the pool, 10 (an idle one is closed after 5 min)
+  tls?: boolean               // required outside a loopback address; on loopback false by default
+  ca?: string                 // PEM of an authority of its own (the ca.pem of MySQL...)
+  readOnly?: boolean          // every connection read-only: required by a read-only Database
+  datetimeZone?: string       // IANA zone of the DATETIME columns, "UTC" (see below)
+  tinyIntBoolean?: boolean    // TINYINT(1) read as a boolean, true; false reads it as a number
+  legacyUtf8Latin1?: boolean  // an old database storing UTF-8 bytes in latin1 columns: decoded here
+  connectTimeoutMs?: number   // opening of a connection, 10 000
+}
+
+interface MysqlDb {                               // the pool or a transaction: what a model sees (Model<MysqlDb>)
+  <T extends readonly object[] = Row[]>(strings: TemplateStringsArray, ...values: unknown[]): Query<T>
+  (value: unknown, ...columns: string[]): Helper    // identifier, in ( ), insert / update / select lists
+}
+interface MysqlSql extends MysqlDb {
+  begin<R>(fn: (tx: MysqlTransaction) => R | Promise<R>): Promise<R>
+  end(): Promise<void>                            // idle connections and the lock now, busy ones once released
+}
+interface MysqlTransaction extends MysqlDb { savepoint<R>(fn: (tx: MysqlTransaction) => R | Promise<R>): Promise<R> }
+
+type Result<T> = T & { count: number; lastInsertRowid: number }   // count: rows returned, or rows changed; LAST_INSERT_ID( )
+class MysqlError extends Error { readonly code: string; readonly errno: number }   // code: SQLSTATE (as postgres.js), errno: MySQL number
+```
+
+The templates and helpers are those of SQLite (examples above). The application writes them in the methods of its models, and opens its transactions with `database.transaction`.
+
+- Refused at creation: a password or any option in the URL, a URL without user, host or database, no TLS outside a loopback address (127.0.0.1, ::1; a name such as `localhost` is not one), an unknown `datetimeZone`. Whenever TLS is used, it is verified: chain and host name, loopback included.
+- Authentication: `mysql_native_password` (MariaDB) and `caching_sha2_password` (MySQL). Without TLS, the full password is encrypted with the RSA key of the server, fetched only when the socket is really connected to a loopback address. Refused: clear-text authentication, `sha256_password`, `ed25519`, other character sets than utf8mb4, compression, multiple result sets.
+- Values are always bound to prepared statements, cached per connection (100). Written: string, number (a float or a safe integer), safe bigint, boolean, `Buffer` / `Uint8Array`, a valid `Date`, null; a plain object or an array as JSON text; anything else (`undefined`...) is refused. Read: integers as numbers (refused beyond `Number.MAX_SAFE_INTEGER`), `DECIMAL` and `TIME` as strings (`"-12:30:00"`), dates as `Date` (a zero date such as `0000-00-00` as null), JSON columns parsed (MySQL `JSON`, MariaDB `json`), binary columns as `Buffer`, text as strings.
+- Dates: the session is in UTC. `TIMESTAMP` columns arrive in UTC, `DATE` columns at midnight UTC. `DATETIME` columns are read in `datetimeZone`: a local time that exists twice takes the first one, one that does not exist moves forward (as the `Date` constructor). A `Date` parameter is written in `datetimeZone` whatever its column, as mysql2 does (the server does not say the type of the column): with `"UTC"` every date column is right; with another zone only `DATETIME` is, and `TIMESTAMP` and `DATE` columns are written as text (`"YYYY-MM-DD"`, `"YYYY-MM-DD HH:MM:SS.mmm"` in UTC).
+- Transactions: one connection until the end. Using the root `sql` inside a transaction throws. The statements of a transaction run in the order they are started; one started inside it runs before its commit or rollback, one started after its end is refused (`mysql: the transaction is finished`). A failed rollback closes the connection.
+- MySQL commits each `create table` / `alter table` by itself: a migration is not atomic (migrations inspect the real state and can be played again), `Database.check` is refused (no dry run), and `maxTransactionMs` is refused (MySQL only limits a statement). `lockTimeout` sets `innodb_lock_wait_timeout` (seconds only: `"10s"`).
+- MySQL has no `returning` (MariaDB has it for `insert` and `delete`): read `lastInsertRowid`.
+- A payload received larger than 64 MB closes the connection.
+
+---
+
+## `Auth` (`src/auth.ts`, `src/rights.ts`)
+
+The sensitive part of the users and sessions; the storage is delegated to two providers (next section).
+
+```ts
+class Auth {
+  constructor(options: AuthOptions)          // reads config.session and config.rateLimit
+  readonly endPoints: EndPoints              // /login /refresh /logout /stepup: mount in an unprotected group
+  readonly guard: RequestHandler             // used by RouteGroup.guarded: sets ctx.session or answers 401
+  static readonly stepUp: Filter             // route filter (Auth.stepUp): 403 "step-up required" without recent confirmation
   readonly loginLimiter: RateLimiter
   readonly refreshLimiter: RateLimiter
 
-  readonly login: (login: string, password: string, requestId?: string) => Promise<SessionTokens>  // null if refused
-  readonly create: (userId: string) => Promise<SessionTokens>      // after an external check (LDAP...)
-  readonly refresh: (refreshToken: string) => Promise<SessionTokens>
+  readonly login: (login: string, password: string, requestId?: string) => Promise<SessionTokens>  // null if refused (UserStore.verifyPassword)
+  readonly create: (userId: string) => Promise<SessionTokens>      // a user checked by other means (SSO, magic link)
+  readonly refresh: (refreshToken: string) => Promise<SessionTokens>   // null: unknown, expired or reused
   readonly logout: (refreshToken: string) => Promise<void>
-  readonly revokeUser: (userId: string) => Promise<void>
+  readonly revokeUser: (userId: string) => Promise<void>             // ends every session of the user
   readonly loginBlockedFor: (login: string) => number              // ms to wait, 0 if allowed
   readonly grantStepUp: (ctx: Ctx) => Promise<void>                // identity checked by the application
   readonly stepUpWith: (ctx: Ctx, method: string) => Promise<boolean>
-}
+  readonly hasRight: (user: Identity, right: string) => Promise<boolean>    // refusal logged (auth.forbidden)
+  readonly setGroups: (actor: Identity, userId: string, groupIds: readonly string[]) => Promise<void>
+    // 403 (auth.rights.refused) for a group whose rights the actor does not all hold; auth.rights.changed otherwise
 
-interface SessionSettings { accessMinutes: number; refreshMinutes: number; maxPerUser: number; stepUpMinutes: number }  // config.session
-interface SessionRateLimits { loginPerMinute: number; loginFailures: number; loginFailureMinutes: number; refreshPerMinute: number }  // config.rateLimit
-interface SessionOptions { rateLimit: SessionRateLimits; stepUpVerifiers?: Record<string, StepUpVerifier> }   // security events: SecurityLog.app
-type StepUpVerifier = (user: SessionUser, ctx: Ctx) => Promise<boolean>   // reads its proof with ctx.bodyValue
-interface SessionUser { id: string; login: string; grps: string[] }
+  // API keys: no route given, the application writes its own (need + Auth.stepUp recommended)
+  readonly createKey: (userId: string, label: string, expires?: Date) => Promise<string>
+    // "z4k_..." given once; 400: label empty or > 100 chars, expiry past; 409: above session.maxKeysPerUser
+  readonly keysOf: (userId: string) => Promise<ApiKeyInfo[]>         // never the keys themselves
+  readonly revokeKey: (actor: Identity, userId: string, keyId: string) => Promise<void>   // 404: not a key of this user
+}
+interface ApiKeyInfo { id: string; label: string; created: Date; expires: Date /* null: permanent */ }
+
+interface AuthOptions { config: Config; users: UserStore; sessions: SessionStore; stepUpVerifiers?: Record<string, StepUpVerifier> }
+type StepUpVerifier = (user: Identity, ctx: Ctx) => Promise<boolean>   // reads its proof with ctx.bodyValue
 interface SessionTokens { access: string; refresh: string; accessExpiresIn: number; refreshExpiresIn: number }
+interface Identity { id: string; login: string; groups: string[] }      // ctx.session.user; extend by declaration merging
+interface Session { id: string; kind: "session" | "key"; user: Identity; stepUpUntil: number }   // ctx.session
 ```
 
-Routes of `sessions.endPoints`:
+- Rights are `"resource/action"`. Granted by the same right, by `"resource/*"`, or by `"*"`. The joker is accepted at the end only. The rights of a user are the union of the rights of his groups.
+- Sessions and identities are cached 5 s, the groups too. Refusals carry the request id (hidden by the guard on the user object of the request).
+- A refresh rotates both tokens. A replaced refresh token used again, or two simultaneous refreshes with the same token, end the session.
+- At most `session.maxPerUser` sessions per user: the oldest end.
+- An API key is a permanent session of its user (`kind: "key"`), sent as `Authorization: Bearer z4k_...`: it carries the rights of its user (a program with fewer rights is a service account, a user of its own). No refresh token, an optional expiry, never a step-up (`/stepup` and `Auth.stepUp` answer 403), not counted in `maxPerUser`. `revokeUser` ends its keys too. Security log: `auth.key.created`, `auth.key.revoked`.
+
+Routes of `auth.endPoints`:
 
 ```
 POST /login    { login, password }   -> SessionTokens        (rate limited per IP and per login)
@@ -508,6 +609,56 @@ The client sends `Authorization: Bearer <access>`. No cookies. Opaque tokens, on
 
 ---
 
+## Providers (`src/stores.ts`, `src/user-manager.ts`, `src/session-manager.ts`, `@r-libre/z4js/testing`)
+
+They store and find, `Auth` decides. Dates in ms.
+
+```ts
+interface UserStore {
+  get(id: string): Promise<Identity>                                 // null: unknown or disabled (401)
+  verifyPassword(login: string, password: string): Promise<string>   // the id, or null
+  groups(): Promise<Group[]>
+  setGroups?(userId: string, groupIds: string[]): Promise<void>      // optional (absent with LDAP); called by auth.setGroups
+}
+interface Group { id: string; name: string; rights: string[] }
+
+interface SessionStore {
+  insert(session: StoredSession): Promise<void>                      // throws on a hash already stored
+  byAccess(hash: string): Promise<StoredSession>
+  byRefresh(hash: string): Promise<StoredSession>                    // current OR previous refresh hash
+  rotate(id: string, expectedRefreshHash: string, tokens: RotatedTokens): Promise<boolean>   // only if still expected
+  setStepUp(id: string, until: number): Promise<void>
+  remove(id: string): Promise<void>
+  ofUser(userId: string): Promise<SessionInfo[]>                     // without hashes
+  purge(now: number): Promise<void>                                  // expired sessions and keys
+}
+interface StoredSession { id; userId; created; kind: "session" | "key"; label; accessHash; accessExpires; refreshHash; refreshExpires; previousRefreshHash; stepUpUntil }
+type SessionInfo = Omit<StoredSession, "accessHash" | "refreshHash" | "previousRefreshHash">
+interface RotatedTokens { accessHash: string; accessExpires: number; refreshHash: string; refreshExpires: number }
+
+class UserManager extends Model implements UserStore {              // tables z4_users, z4_groups
+  constructor(options?: { database?: Database; prefix?: string /*"z4_"*/; priority?: number /*10*/ })
+  addGroup(name: string, rights: string[]): Promise<string>         // the id (UUID)
+  addUser(login: string, password: string, groupIds: string[]): Promise<string>   // password null: no local password
+  setPassword(id: string, password: string): Promise<void>          // null removes it; sessions stay (auth.revokeUser)
+}
+
+class SessionManager implements SessionStore {
+  constructor(options?: { memory?: boolean; database?: Database; prefix?: string /*"z4_"*/; priority?: number /*30*/ })
+}
+
+// @r-libre/z4js/testing (node:test): the conformance suites of a provider
+function testUserStore(create: () => Promise<{ store: UserStore; login: string; password: string }>): void
+function testSessionStore(create: () => Promise<SessionStore>): void
+```
+
+- `UserManager` and `SessionManager` (database) are models: create them before `database.open`. Their tables use only `varchar` / `text` (dates as ISO text, lists as JSON text). `UserManager` hashes passwords with `password.ts` and stores a weaker hash again at login.
+- An older database of z4js (tables `users`, `groups` without prefix) is copied into the new tables when they are created; the old tables (and `sessions`) are left untouched. Sessions are not copied: users log in again.
+- `SessionManager( { memory: true } )`: lost at restart, 10 000 sessions at most.
+- Users elsewhere (existing table, LDAP): implement `UserStore` (a `Model` of the application, or an LDAP bind in `verifyPassword`, without `setGroups`), keep `Auth`.
+
+---
+
 ## Passwords (`src/password.ts`)
 
 ```ts
@@ -516,7 +667,7 @@ function verifyPassword(password: string, stored: string): Promise<boolean>
 function needsRehash(stored: string): boolean
 ```
 
-PBKDF2-SHA256, 600 000 iterations (about 100 ms). NFC normalized, 64 characters at most, constant time comparison.
+PBKDF2-SHA256, 600 000 iterations (about 100 ms). NFC normalized, 64 characters at most, constant time comparison. `verifyPassword( password, null )` (unknown login, account without local password) does the same work, then returns `false`: the answer time does not tell which accounts exist. A provider with its own legacy hashes compares them itself (or wraps them: `verifyPassword( sha256hex( password ), stored )`), then may store `hashPassword( password )`.
 
 ---
 
@@ -686,7 +837,7 @@ const MAX_TASK_TEXT = 256
 // main
 const tasks = new Tasks( )
 const workers = new Workers( { config, tasks } )
-const api = RouteGroup.guarded( "/api", sessions.guard, access ).add( "/tasks", tasks )
+const api = RouteGroup.guarded( "/api", auth ).add( "/tasks", tasks )
 
 // handler (importer: the object given by workers.start( "import" ))
 const task = tasks.create( ctx.session.user )
@@ -752,7 +903,7 @@ const SECURITY_EVENTS = ["auth.login.ok", "auth.login.failed", "auth.unauthorize
 
 class SecurityLog {
   static create(options?: SecurityLogOptions): SecurityLog   // { file?, mode?, extraEvents? }. once per process, by the main (required)
-  static get app(): SecurityLog                       // read by Access and Sessions (throws before create)
+  static get app(): SecurityLog                       // read by Auth (throws before create)
   log(event: string, data?: Record<string, unknown>, requestId?: string): void   // unknown event: throws
   close(): void
 }
@@ -787,7 +938,7 @@ class ObjectValidator<T> {
 class ShapeError extends Error {}     // names the field, never the value
 ```
 
-Only the declared fields are kept. `Fields<T>` must describe every key of `T`: a forgotten field fails to compile. Strings are rejected when too long unless `.truncate()`.
+Only the declared fields are kept. `Fields<T>` must describe every key of `T`: a forgotten field fails to compile. Strings are rejected when too long unless `.truncate()`. `.format(regex)` keeps a copy of the regex and tests from the start of the string each time: a `g` or `y` flag gives the same answer at every call, and the regex of the caller is never touched.
 
 ---
 
@@ -801,6 +952,7 @@ groupInt(m: RegExpExecArray, i: number): number            // integer of a regex
 argValue(name: string, args?: string[]): string          // --name=value or --name value, null if absent
 errorCode(e: unknown): string                            // "ENOENT", SQLSTATE..., "" if none
 clamp<T>(v: T, min: T, max: T): T
+isLoopback(host: string): boolean                        // 127.0.0.0/8 or ::1; a name ("localhost") is not one
 pad(what: any, size: number, ch?: string): string
 sprintf(format: string, ...args: any[]): string
 kebabCase(text: string): string
@@ -812,11 +964,12 @@ type UUID = string & { ... }
 isUUID(v: unknown): v is UUID
 toUUID(v: unknown): UUID
 parseSqlDate(text: string, part: "date" | "datetime" | "any", utc: boolean): Date
-checkedDate(utc: boolean, y, mo, d, h?, mi?, s?, ms?): Date   // null if the date does not exist
+checkedDate(utc: boolean, y, mo, d, h?, mi?, s?, ms?): Date   // null if the date does not exist (year 0 included); years 1 to 99 kept
 date_to_sql(date: Date, withHours: boolean): string
 parseIntlDate(value: string, fmts: string): Date
-formatIntlDate(date: Date, fmt: string, utc?: boolean): string
-date_clone, date_hash, date_calc_weeknum, calcAge, date_sql_utc
+formatIntlDate(date: Date, fmt: string, utc?: boolean): string   // utc applies to every specifier, week included
+date_calc_weeknum(date: Date, utc?: boolean): number   // not ISO: weeks start on Sunday, week 1 holds January 1st (1 to 54)
+date_clone, date_hash, calcAge, date_sql_utc
 ```
 
 ---
@@ -838,7 +991,7 @@ npm start | z4js log [--level=warn]
 
 `log` colors the log lines read on the standard input, by level, when the output is a terminal (`NO_COLOR` disables it); `--level` hides the lines below a level, the security lines (`SEC`) are always shown. The logger itself never writes colors.
 
-`apidoc` writes the OpenAPI 3 description of the routes, read from the sources by the TypeScript compiler (nothing runs). Found: groups, routes, path/query/body values with their types and options (literals only), `res.status( n )`, `new HttpError( code, message )`, known filters (guard, step-up, rate limiter), the comment above each handler. Non-literal values are reported as warnings.
+`apidoc` writes the OpenAPI 3 description of the routes, read from the sources by the TypeScript compiler (nothing runs). Found: groups, routes, the values read on the `Ctx` (`ctx.paramValue`, `ctx.bodyValue`, `ctx.queryValue`, `ctx.filesOf`) with their types and options (literals only), `ctx.status( n )`, `new HttpError( code, message )`, known filters (guard, step-up, rate limiter), the comment above each handler. Non-literal values are reported as warnings.
 
 ---
 
@@ -848,8 +1001,10 @@ npm start | z4js log [--level=warn]
 
 ```ts
 import { join } from "node:path"
-import { Access, Config, ConfigError, Logger, Model, RouteGroup, SecurityLog, Sessions, Workers, serve, sqlite } from "@r-libre/z4js"
+import { Auth, Config, ConfigError, Database, Logger, RouteGroup, SecurityLog, SessionManager, Workers, serve } from "@r-libre/z4js"
+import database from "@r-libre/z4js/sqlite"         // or "@r-libre/z4js/postgresql", "@r-libre/z4js/mysql": only the path changes
 import { AppConfig } from "./config"
+import { users } from "./models"                    // export const users = new UserManager( ), a model
 import { NotesEP } from "./notes"
 
 let config: AppConfig
@@ -863,26 +1018,25 @@ catch( e ) {
 
 const logger = Logger.create( config.log )
 SecurityLog.create( { file: config.securityLog.file } )
-const sql = sqlite( join( config.data, "app.db" ) )
+const sql = database( join( config.data, "app.db" ), { exclusive: !config.debug } )
 
-const access = new Access( )
-const sessions = new Sessions( config.session, { rateLimit: config.rateLimit } )
+const sessions = new SessionManager( )            // a model too: before open
+const auth = new Auth( { config, users, sessions } )
 
-await Model.updateAll( sql )
-await Model.validateAll( sql )
+await Database.main.open( sql )                   // after the stores, which are models
 
 const workers = new Workers( { config } )
 await workers.start( "stats" )                    // found by the end points with Workers.get
 
-const api = RouteGroup.guarded( "/api", sessions.guard, access )
+const api = RouteGroup.guarded( "/api", auth )
   .add( "/notes", new NotesEP( ) )
 
-const auth = RouteGroup.unprotected( "/auth" )
-  .add( "/", sessions.endPoints )
+const open = RouteGroup.unprotected( "/auth" )
+  .add( "/", auth.endPoints )
 
 await serve( {
   config,
-  groups: [api, auth],
+  groups: [api, open],
   statics: [{ path: "/", folder: config.www }],
   onStop: async ( ) => {
     await workers.stop( )
@@ -947,12 +1101,13 @@ export class NotesEP extends EndPoints {
 
 ```ts
 import { Model } from "@r-libre/z4js"
-import type { Db, SqliteDb } from "@r-libre/z4js"
+import type { Db } from "@r-libre/z4js"
+import type { SqliteDb } from "@r-libre/z4js/sqlite"
 
 // the notes table and its queries
 export class NotesModel extends Model<SqliteDb> {
   constructor( ) {
-    super( "notes", 40 )    // after users (20)
+    super( "notes", { priority: 40 } )    // after users (20); another database: { database: legacy }
   }
 
   override async onMigrate( db: Db, version: number ): Promise<number> {
@@ -1081,7 +1236,7 @@ runWorker( )
 }
 ```
 
-The banner gives `require` to the CommonJS dependencies bundled in an ESM output. `dev.run` names the entry point to run (the source, one of `entryPoints`); it is required as soon as there are several. Other keys: `define` (esbuild define expressions), `copy` (`[{ "from": "assets", "to": "assets" }]`, copied into `outdir` after each build). Defaults: `entryPoints` `["src/main.ts"]`, `outdir` `./bin`, target `node20`; the `esbuild` object is applied last.
+The banner gives `require` to the CommonJS dependencies bundled in an ESM output. `dev.run` names the entry point to run (the source, one of `entryPoints`); it is required as soon as there are several. Other keys: `define` (esbuild define expressions), `copy` (`[{ "from": "assets", "to": "assets" }]`, copied into `outdir` after each build). Defaults: `entryPoints` `["src/main.ts"]`, `outdir` `./bin`, target `node24`; the `esbuild` object is applied last.
 
 The alias replaces `iconv-lite` (loaded by Express through body-parser, more than 500 KB of encoding tables) by `src/iconv-lite.ts`, which decodes with the `TextDecoder` of Node: about 340 KB less in the bundle. Only difference: a JSON body in utf-32 or utf-7 gets a 415. Optional: without the alias, the real iconv-lite is bundled. Details, and how to remove it, in the header of `src/iconv-lite.ts`.
 
@@ -1127,11 +1282,13 @@ The second alias replaces `mime-db` (loaded by Express through mime-types: 2522 
 - Every route declares `need` (`null` for no right): a route without it is refused at its declaration.
 - Refuse with `throw new HttpError( code, "short message" )`. Never put a value, an id from the request or an internal detail in the message.
 - SQL is written with tagged templates only, in the methods of the model that owns the data, nowhere else. Never build SQL text by concatenation.
-- `ctx.session.user` is a `SessionUser` (`id`, `login`, `grps`), a copy per request. Log with `Logger.app`: there is no logger in `ctx`, and a logger is never passed around.
+- `ctx.session.user` is an `Identity` (`id`, `login`, `groups`), a frozen copy per request. Log with `Logger.app`: there is no logger in `ctx`, and a logger is never passed around.
 - Rights are `"resource/create"`, `"resource/read"`, `"resource/update"` or `"resource/delete"`, nothing else; `"resource/*"` and `"*"` grant more. A business action (import, export, recount) takes the CRUD right it amounts to: an import creates, so `"notes/create"`.
 - `Config` fields are `readonly` and frozen. Never read `process.env` for settings: add a field.
 - A secret is never written in the config file: the key gives the path of a file holding it (`secret()`).
-- `Model.updateAll` must run after `new Access( )` and `new Sessions( )`, which register their models.
+- `Database.main.open( sql )` must run after the stores of z4js are created (`UserManager`, `SessionManager`: they are models), and before `serve`.
+- Never write a guard, a login route or token logic: `Auth` does it whatever the provider. Users elsewhere: write a `UserStore`.
+- The connection is always made by a driver of z4js (`@r-libre/z4js/sqlite`, `@r-libre/z4js/postgresql`, `@r-libre/z4js/mysql`), never by `postgres( )` or another library directly: `open` refuses it.
 - Group prefixes and mount sub-paths have no parameters; route paths may (`/item/:id`).
 - Mutex names are fixed strings, never built from data.
 - Slow by design (no `http.slow` warning) exists for `/login` and `/stepup` only, internally (password hashing). There is no API for it.

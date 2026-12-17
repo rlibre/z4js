@@ -4,28 +4,35 @@
 import { Channel } from "@r-libre/z4js";
 import type { WSocket } from "@r-libre/z4js";
 
-// the live endpoint: keeps the open sockets and sends them the note events
+/**
+ * The live endpoint: keeps the open sockets and sends them the note events.
+ */
 export class LiveChannel extends Channel {
-	private readonly sockets = new Set<WSocket>( );
+	private readonly _sockets = new Set<WSocket>( );	// the open sockets
 
+	/**
+	 * Declares /notes. The events tell titles and authors of notes: readers only.
+	 */
 	constructor( ) {
 		super( );
 
 		this.route( "/notes", {
 			onOpen: socket => {
-				this.sockets.add( socket );
+				this._sockets.add( socket );
 			},
 			// the clients only listen: what they send is ignored
 			onMessage: ( ) => { },
 			onClose: socket => {
-				this.sockets.delete( socket );
+				this._sockets.delete( socket );
 			},
-		// the events tell titles and authors of notes: readers only
 		}, { need: "notes/read" } );
 	}
 
+	/**
+	 * Sends the event to every open socket.
+	 */
 	notify( event: object ) {
-		for( const socket of this.sockets ) {
+		for( const socket of this._sockets ) {
 			socket.send( event );
 		}
 	}

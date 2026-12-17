@@ -5,8 +5,12 @@ import { describe, it } from "node:test";
 import { HttpError, Shape } from "../src/index";
 import { getParam } from "../src/params";
 
-// the HttpError thrown, with its status and message
+/**
+ * The HttpError thrown by fn, with its status and message. Fails the test if fn throws
+ * anything else, or nothing.
+ */
 function refused( fn: ( ) => unknown ): HttpError {
+	// returns the HttpError thrown; fails on any other error
 	try {
 		fn( );
 	}
@@ -15,6 +19,7 @@ function refused( fn: ( ) => unknown ): HttpError {
 		return e;
 	}
 
+	// nothing thrown: fails
 	assert.fail( "refusal expected" );
 }
 
@@ -27,7 +32,8 @@ describe( "scalars", ( ) => {
 	} );
 
 	it( "returns a lowercase uuid", ( ) => {
-		assert.equal( getParam( { a: "0D3F1E2A-1B2C-4D5E-8F90-A1B2C3D4E5F6" }, "a", "uuid" ), "0d3f1e2a-1b2c-4d5e-8f90-a1b2c3d4e5f6" );
+		const uuid = getParam( { a: "0D3F1E2A-1B2C-4D5E-8F90-A1B2C3D4E5F6" }, "a", "uuid" );
+		assert.equal( uuid, "0d3f1e2a-1b2c-4d5e-8f90-a1b2c3d4e5f6" );
 	} );
 
 	it( "refuses a missing value, names it, never echoes a value", ( ) => {
@@ -44,13 +50,17 @@ describe( "scalars", ( ) => {
 	} );
 
 	it( "checks the limits", ( ) => {
-		assert.equal( refused( ( ) => getParam( { a: "abcdef" }, "a", "string", { maxlength: 3 } ) ).code, 400 );
+		const tooLong = refused( ( ) => getParam( { a: "abcdef" }, "a", "string", { maxlength: 3 } ) );
+		assert.equal( tooLong.code, 400 );
 		assert.equal( getParam( { a: "abcdef" }, "a", "string", { maxlength: 3, truncate: true } ), "abc" );
-		assert.equal( refused( ( ) => getParam( { a: "0" }, "a", "integer", { minval: 1 } ) ).code, 400 );
+
+		const tooSmall = refused( ( ) => getParam( { a: "0" }, "a", "integer", { minval: 1 } ) );
+		assert.equal( tooSmall.code, 400 );
 	} );
 
 	it( "ignores inherited properties", ( ) => {
-		assert.equal( refused( ( ) => getParam( {}, "constructor", "any" ) ).code, 400 );
+		const e = refused( ( ) => getParam( {}, "constructor", "any" ) );
+		assert.equal( e.code, 400 );
 	} );
 
 	it( "refuses an unknown type (server error, not a raw value)", ( ) => {
@@ -62,7 +72,9 @@ describe( "scalars", ( ) => {
 describe( "enum", ( ) => {
 	it( "accepts one of its values only", ( ) => {
 		assert.equal( getParam( { s: "open" }, "s", "enum", { values: ["open", "closed"] } ), "open" );
-		assert.equal( refused( ( ) => getParam( { s: "other" }, "s", "enum", { values: ["open", "closed"] } ) ).code, 400 );
+
+		const e = refused( ( ) => getParam( { s: "other" }, "s", "enum", { values: ["open", "closed"] } ) );
+		assert.equal( e.code, 400 );
 	} );
 
 	it( "without values is a server error", ( ) => {
@@ -77,22 +89,34 @@ describe( "arrays", ( ) => {
 	} );
 
 	it( "refuses a bad item", ( ) => {
-		assert.equal( refused( ( ) => getParam( { ids: ["1", "x"] }, "ids", "integer[]" ) ).code, 400 );
+		const e = refused( ( ) => getParam( { ids: ["1", "x"] }, "ids", "integer[]" ) );
+		assert.equal( e.code, 400 );
 	} );
 
 	it( "holds 100 items unless maxitems says otherwise", ( ) => {
 		const many = Array.from( { length: 101 }, ( ) => "1" );
-		assert.match( refused( ( ) => getParam( { ids: many }, "ids", "integer[]" ) ).message, /Too many values/ );
-		assert.equal( refused( ( ) => getParam( { ids: ["1", "2", "3"] }, "ids", "integer[]", { maxitems: 2 } ) ).code, 400 );
+		const tooMany = refused( ( ) => getParam( { ids: many }, "ids", "integer[]" ) );
+		assert.match( tooMany.message, /Too many values/ );
+
+		const overMax = refused( ( ) => getParam( { ids: ["1", "2", "3"] }, "ids", "integer[]", { maxitems: 2 } ) );
+		assert.equal( overMax.code, 400 );
 	} );
 } );
 
 describe( "shape", ( ) => {
-	interface Order { item: string; qty: number }
+	/**
+	 * The object checked by the shape.
+	 */
+	interface Order {
+		item: string;	// up to 20 characters
+		qty: number;	// 1 to 100
+	}
+
 	const shape = Shape.object<Order>( { item: Shape.string( ).maxLen( 20 ), qty: Shape.number( ).minMax( 1, 100 ) } );
 
 	it( "keeps the declared fields only", ( ) => {
-		assert.deepEqual( getParam( { order: { item: "pen", qty: 2, extra: 1 } }, "order", "object", { shape } ), { item: "pen", qty: 2 } );
+		const order = getParam( { order: { item: "pen", qty: 2, extra: 1 } }, "order", "object", { shape } );
+		assert.deepEqual( order, { item: "pen", qty: 2 } );
 	} );
 
 	it( "names the member and the field of a refusal, never the value", ( ) => {
@@ -103,7 +127,11 @@ describe( "shape", ( ) => {
 	} );
 
 	it( "checks each item of an object[]", ( ) => {
-		assert.deepEqual( getParam( { lines: [{ item: "a", qty: 1 }] }, "lines", "object[]", { shape } ), [{ item: "a", qty: 1 }] );
-		assert.equal( refused( ( ) => getParam( { lines: [{ item: "a", qty: 1 }, { item: "b", qty: 0 }] }, "lines", "object[]", { shape } ) ).code, 400 );
+		const lines = getParam( { lines: [{ item: "a", qty: 1 }] }, "lines", "object[]", { shape } );
+		assert.deepEqual( lines, [{ item: "a", qty: 1 }] );
+
+		const badLines = [{ item: "a", qty: 1 }, { item: "b", qty: 0 }];
+		const e = refused( ( ) => getParam( { lines: badLines }, "lines", "object[]", { shape } ) );
+		assert.equal( e.code, 400 );
 	} );
 } );

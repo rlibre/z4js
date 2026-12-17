@@ -23,39 +23,59 @@ import { failure, success } from "./print";
 import { findRunnableOutput } from "./runner";
 import type { NodeRunner } from "./runner";
 
+/**
+ * What the plugin does after a successful build.
+ */
 export interface DevPluginOptions {
-	// false: never run the output (--no-run)
-	run?: boolean;
+	run?: boolean;		// false: never run the output (--no-run)
 	// false: run it once, do not restart it after the next builds (--no-restart)
 	restart?: boolean;
 }
 
+/**
+ * The esbuild plugin of the dev command: times each build and, after a successful one,
+ * runs the output again with the runner.
+ */
 export function devPlugin( config: BuildConfig, runner: NodeRunner, { run = true, restart = true }: DevPluginOptions = {} ): Plugin {
-	let started = 0;
+	let started = 0;	// performance.now( ) at the start of the current build, ms
 
 	return {
 		name: "z4js-dev",
+
+		/**
+		 * Registers the timer at the start of each build, the run at its end.
+		 */
 		setup( build ) {
+			// the start of each build, for its duration
 			build.onStart( ( ) => {
 				started = performance.now( );
 			} );
 
+			// the end of each build
 			build.onEnd( async result => {
+				// returns on a failed build: the diagnostics plugin writes the errors
 				if( result.errors.length ) {
 					return;
 				}
 
-				success( "built", `${Math.round( performance.now( ) - started )}ms` );
+				// the duration of the build
+				const elapsedMs = Math.round( performance.now( ) - started );
+				success( "built", `${elapsedMs}ms` );
 
-				if( !run || ( !restart && runner.target ) ) {
+				// returns when the output is never run, or already runs without restart
+				const isRunWanted = run && ( restart || !runner.target );
+				if( !isRunWanted ) {
 					return;
 				}
 
+				// the output, run again; a failure is written, the watch goes on
 				try {
-					await runner.restart( findRunnableOutput( config, result.metafile ), config );
+					const target = findRunnableOutput( config, result.metafile );
+					await runner.restart( target, config );
 				}
 				catch( error ) {
-					failure( error instanceof Error ? error.message : String( error ) );
+					const message = error instanceof Error ? error.message : String( error );
+					failure( message );
 				}
 			} );
 		},

@@ -58,37 +58,6 @@
     }
   });
 
-  // x4-internal:copy-state
-  var copy_state_default = "C:\\dev\\rlibre\\z4-2026\\demo\\frontend\\public\\index.html\x00282\x001790868506179.5874";
-
-  // node_modules/x4js/cli/dev-client.js
-  var events = new EventSource("/esbuild");
-  Object.defineProperty(events, "__x4CopyState", { value: copy_state_default });
-  events.addEventListener("change", (event) => {
-    const change = JSON.parse(event.data);
-    const changed = [...change.added, ...change.removed, ...change.updated];
-    if (change.added.length === 0 && change.removed.length === 0 && change.updated.length > 0 && change.updated.every((file) => file.endsWith(".css"))) {
-      const pending = new Set(change.updated);
-      const links = document.querySelectorAll('link[rel="stylesheet"]');
-      for (const link of links) {
-        const current2 = new URL(link.href);
-        if (!pending.has(current2.pathname))
-          continue;
-        const next = link.cloneNode();
-        const url = new URL(link.href);
-        url.searchParams.set("x4", Date.now().toString());
-        next.href = url.href;
-        next.onload = () => link.remove();
-        link.after(next);
-        pending.delete(current2.pathname);
-      }
-      if (pending.size === 0)
-        return;
-    }
-    if (changed.length)
-      location.reload();
-  });
-
   // node_modules/x4js/src/core/core_i18n.ts
   var languages = {};
   function createLanguage(name, base) {
@@ -855,7 +824,7 @@
     }
   };
   __name(_EventSource, "EventSource");
-  var EventSource2 = _EventSource;
+  var EventSource = _EventSource;
 
   // node_modules/x4js/src/core/core_element.ts
   var _events, _timers, _cleanup;
@@ -1022,7 +991,7 @@
     on(name, listener) {
       console.assert(listener !== void 0 && listener !== null);
       if (!__privateGet(this, _events)) {
-        __privateSet(this, _events, new EventSource2(this));
+        __privateSet(this, _events, new EventSource(this));
       }
       __privateGet(this, _events).addListener(name, listener);
       return {
@@ -1532,7 +1501,7 @@
     return c === "." || c === "[";
   }
   __name(_path_matches, "_path_matches");
-  var _StateManager = class _StateManager extends EventSource2 {
+  var _StateManager = class _StateManager extends EventSource {
     constructor(initialState) {
       super();
       __publicField(this, "_state");
@@ -1930,9 +1899,9 @@
         * Sets multiple DOM event listeners on the component's DOM element.
         * @param events - An object where keys are event names and values are their corresponding handler functions.
         */
-    setDOMEvents(events2) {
-      for (const name in events2) {
-        this.addDOMEvent(name, events2[name]);
+    setDOMEvents(events) {
+      for (const name in events) {
+        this.addDOMEvent(name, events[name]);
       }
     }
     // :: HILEVEL EVENTS ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
@@ -12155,79 +12124,121 @@
   // src/server.ts
   var _Server = class _Server {
     constructor() {
-      __publicField(this, "tokens", null);
+      __publicField(this, "_tokens", null);
     }
+    // null when logged out
+    /**
+     * Opens a session; throws when the backend refuses it.
+     */
     async login(login, password) {
-      this.tokens = await this.send("POST", "/auth/login", { login, password });
+      this._tokens = await this._send("POST", "/auth/login", { login, password });
     }
+    /**
+     * Ends the session; a failure of the backend is ignored, the tokens are forgotten
+     * anyway.
+     */
     async logout() {
-      if (this.tokens) {
-        await this.send("POST", "/auth/logout", { refresh: this.tokens.refresh }).catch(() => {
+      if (this._tokens) {
+        await this._send("POST", "/auth/logout", { refresh: this._tokens.refresh }).catch(() => {
         });
-        this.tokens = null;
+        this._tokens = null;
       }
     }
-    // a call to the API: refresh on 401, step-up on 403 "step-up required", then once again.
-    // a FormData body is sent as multipart (files), anything else as JSON
+    /**
+     * A call to the API: refresh on 401, step-up on 403 "step-up required", then once again.
+     * A FormData body is sent as multipart (files), anything else as JSON.
+     */
     async call(method, path, body) {
       try {
-        return await this.send(method, path, body);
+        return await this._send(method, path, body);
       } catch (e) {
         const { status, message } = e;
-        const again = status === 401 && await this.refresh() || message === "step-up required" && await this.stepUp();
+        let again = false;
+        const isUnauthorized = status === 401;
+        if (isUnauthorized) {
+          again = await this._refresh();
+        }
+        const needsStepUp = !again && message === "step-up required";
+        if (needsStepUp) {
+          again = await this._stepUp();
+        }
         if (!again) {
           throw e;
         }
-        return this.send(method, path, body);
+        return this._send(method, path, body);
       }
     }
-    // the live events of the notes and the progress of the tasks
+    /**
+     * Opens the live events of the notes and the progress of the tasks.
+     */
     async openSockets() {
-      await this.openSocket("/api/live/notes", (e) => `note.${e.event}`);
-      await this.openSocket("/api/tasks", (e) => `task.${e.phase}`);
+      await this._openSocket("/api/live/notes", (e) => `note.${e.event}`);
+      await this._openSocket("/api/tasks", (e) => `task.${e.phase}`);
     }
-    // a one-time ticket (POST on the endpoint path), then the socket within 1 s. each
-    // message is fired as a global message, named by nameOf
-    async openSocket(path, nameOf) {
+    /**
+     * A one-time ticket (POST on the endpoint path), then the socket within 1 s. Each
+     * message is fired as a global message, named by nameOf.
+     */
+    async _openSocket(path, nameOf) {
       const { ticket } = await this.call("POST", path);
-      const ws = new WebSocket(`${"http://127.0.0.1:4400".replace(/^http/, "ws")}${path}?ticket=${encodeURIComponent(ticket)}`);
+      const wsBase = "http://127.0.0.1:4400".replace(/^http/, "ws");
+      const ws = new WebSocket(`${wsBase}${path}?ticket=${encodeURIComponent(ticket)}`);
       ws.onmessage = (e) => {
         const event = JSON.parse(e.data);
         Application.fireGlobal(nameOf(event), event);
       };
     }
-    async send(method, path, body) {
-      const form = body instanceof FormData;
-      const headers = form ? {} : { "content-type": "application/json" };
-      if (this.tokens) {
-        headers.authorization = "Bearer " + this.tokens.access;
+    /**
+     * One call, with the access token; returns the JSON answer. Throws a ServerError when
+     * the status is not 2xx.
+     */
+    async _send(method, path, body) {
+      const isMultipart = body instanceof FormData;
+      const headers = isMultipart ? {} : { "content-type": "application/json" };
+      if (this._tokens) {
+        headers.authorization = "Bearer " + this._tokens.access;
       }
-      const res = await fetch("http://127.0.0.1:4400" + path, { method, headers, body: form ? body : body ? JSON.stringify(body) : void 0 });
+      let payload = void 0;
+      if (isMultipart) {
+        payload = body;
+      } else if (body) {
+        payload = JSON.stringify(body);
+      }
+      const res = await fetch("http://127.0.0.1:4400" + path, { method, headers, body: payload });
       const json = await res.json().catch(() => null);
       if (!res.ok) {
-        const error = Object.assign(new Error(json?.error ?? res.statusText), { status: res.status });
+        const message = json?.error ?? res.statusText;
+        const error = Object.assign(new Error(message), { status: res.status });
         throw error;
       }
       return json;
     }
-    async refresh() {
-      if (!this.tokens) {
+    /**
+     * New tokens from the refresh token. Returns false when there is no session or the
+     * backend refuses it (the session is then over).
+     */
+    async _refresh() {
+      if (!this._tokens) {
         return false;
       }
       try {
-        this.tokens = await this.send("POST", "/auth/refresh", { refresh: this.tokens.refresh });
+        this._tokens = await this._send("POST", "/auth/refresh", { refresh: this._tokens.refresh });
         return true;
       } catch {
-        this.tokens = null;
+        this._tokens = null;
         return false;
       }
     }
-    async stepUp() {
+    /**
+     * Asks the password again and elevates the session. Returns false when the user
+     * cancels; throws when the backend refuses the password.
+     */
+    async _stepUp() {
       const password = await InputBox.showAsync("Cette action demande de confirmer votre mot de passe", "", "Confirmation", { password: true });
       if (!password) {
         return false;
       }
-      await this.send("POST", "/auth/stepup", { password });
+      await this._send("POST", "/auth/stepup", { password });
       return true;
     }
   };
@@ -12241,57 +12252,69 @@
   }
   __name(showError, "showError");
   var _NotesView = class _NotesView extends VBox {
+    /**
+     * Builds the toolbar, the form of a new note and the list, then follows the global
+     * messages.
+     */
     constructor(props) {
       super(props);
-      // the recount task in progress and its box, null when none
-      __publicField(this, "task", null);
-      __publicField(this, "progress", null);
+      __publicField(this, "_task", null);
+      // the recount task in progress, null when none
+      __publicField(this, "_progress", null);
+      // its box, null when none
       // task messages received while the recount request runs: the worker may report
       // before the answer gives the id. null when no request runs
-      __publicField(this, "early", null);
+      __publicField(this, "_early", null);
       this.mapPropEvents(props, "logout");
       this.setContent([
         new HBox({ cls: "toolbar", content: [
           new Label({ text: `Connecté en tant que ${props.login}` }),
           new Flex(),
           this.refs.stats = new Label({ cls: "stats" }),
-          new Button({ label: "Compter les mots", click: /* @__PURE__ */ __name(() => this.count(), "click") }),
-          new Button({ label: "Recompter (tâche)", click: /* @__PURE__ */ __name(() => this.recount(), "click") }),
-          new Button({ label: "Déconnexion", click: /* @__PURE__ */ __name(() => this.logout(), "click") })
+          new Button({ label: "Compter les mots", click: /* @__PURE__ */ __name(() => this._count(), "click") }),
+          new Button({ label: "Recompter (tâche)", click: /* @__PURE__ */ __name(() => this._recount(), "click") }),
+          new Button({ label: "Déconnexion", click: /* @__PURE__ */ __name(() => this._logout(), "click") })
         ] }),
         this.refs.form = new Form({ cls: "create", content: [
           this.refs.title = new TextEdit({ label: "Titre", name: "title", type: "text", value: "" }),
           this.refs.text = new TextArea({ label: "Texte" }),
           new HBox({ content: [
-            new Button({ label: "Ajouter la note", click: /* @__PURE__ */ __name(() => this.add(), "click") }),
+            new Button({ label: "Ajouter la note", click: /* @__PURE__ */ __name(() => this._add(), "click") }),
             new Button({ label: "Importer un fichier texte", click: /* @__PURE__ */ __name(() => this.refs.files.showDialog(), "click") })
           ] }),
           // the file picker of the browser, hidden: the button above opens it
-          this.refs.files = new FileDialog({ accept: ".txt,text/plain", callback: /* @__PURE__ */ __name((files) => this.importFile(files[0]), "callback") })
+          this.refs.files = new FileDialog({ accept: ".txt,text/plain", callback: /* @__PURE__ */ __name((files) => this._importFile(files[0]), "callback") })
         ] }),
         this.refs.list = new VBox({ cls: "list" })
       ]);
       this.onGlobalEvent((ev) => {
         if (ev.msg.startsWith("note.")) {
-          this.refresh().catch(showError);
+          this._refresh().catch(showError);
         } else if (ev.msg.startsWith("task.")) {
-          this.onTask(ev.params);
+          this._onTask(ev.params);
         }
       });
-      this.refresh().catch(showError);
+      this._refresh().catch(showError);
     }
-    async refresh() {
+    /**
+     * Rebuilds the list from the notes of the backend; throws when the call fails.
+     */
+    async _refresh() {
       const notes = await server.call("GET", "/api/notes/all");
-      this.refs.list.setContent(notes.map((note) => new HBox({ cls: "note", content: [
+      const rows = notes.map((note) => new HBox({ cls: "note", content: [
         new Label({ cls: "title", text: note.title }),
         new Label({ cls: "author", text: `par ${note.author}` }),
         new Flex(),
-        new Button({ label: "Supprimer", click: /* @__PURE__ */ __name(() => this.remove(note), "click") })
-      ] })));
+        new Button({ label: "Supprimer", click: /* @__PURE__ */ __name(() => this._remove(note), "click") })
+      ] }));
+      this.refs.list.setContent(rows);
     }
-    // the text is read from the TextArea itself: in x4js 2.3.8, TextArea does not pass
-    // its name to its textarea, so Form.getValues( ) does not see it
-    async add() {
+    /**
+     * Adds the note of the form, then empties the form. The text is read from the
+     * TextArea itself: in x4js 2.3.8, TextArea does not pass its name to its textarea, so
+     * Form.getValues( ) does not see it.
+     */
+    async _add() {
       const { title } = this.refs.form.getValues();
       const text = this.refs.text.getText();
       try {
@@ -12302,8 +12325,10 @@
         showError(e);
       }
     }
-    // a text file becomes a note, titled by its name: sent as multipart (field "file")
-    async importFile(file) {
+    /**
+     * A text file becomes a note, titled by its name: sent as multipart (field "file").
+     */
+    async _importFile(file) {
       if (!file) {
         return;
       }
@@ -12315,65 +12340,81 @@
         showError(e);
       }
     }
-    // the backend asks for a step-up: server.call asks the password again
-    async remove(note) {
+    /**
+     * Deletes the note. The backend asks for a step-up: server.call asks the password
+     * again.
+     */
+    async _remove(note) {
       try {
         await server.call("DELETE", `/api/notes/item/${note.id}`);
       } catch (e) {
         showError(e);
       }
     }
-    async count() {
+    /**
+     * Counts the words by the worker, shown in the toolbar.
+     */
+    async _count() {
       try {
-        const r = await server.call("GET", "/api/notes/stats");
-        this.refs.stats.setText(`${r.notes} notes, ${r.words} mots (worker ${r.by})`);
+        const stats = await server.call("GET", "/api/notes/stats");
+        this.refs.stats.setText(`${stats.notes} notes, ${stats.words} mots (worker ${stats.by})`);
       } catch (e) {
         showError(e);
       }
     }
-    // the same count as a task of the worker: the answer gives its id, the progress
-    // comes as global messages (onTask)
-    async recount() {
-      this.early = [];
+    /**
+     * The same count as a task of the worker: the answer gives its id, the progress
+     * comes as global messages (_onTask).
+     */
+    async _recount() {
+      this._early = [];
       try {
         const { task } = await server.call("POST", "/api/notes/recount");
-        this.task = task;
-        this.progress = new ProgressionBox("Comptage des mots");
-        this.progress.show();
+        this._task = task;
+        this._progress = new ProgressionBox("Comptage des mots");
+        this._progress.show();
       } catch (e) {
         showError(e);
       }
-      const early = this.early;
-      this.early = null;
-      early.forEach((e) => this.onTask(e));
+      const early = this._early;
+      this._early = null;
+      early.forEach((e) => this._onTask(e));
     }
-    // our recount moves its box; the end of another task (a broadcast task,
-    // a recount started elsewhere) is a notification
-    onTask(e) {
-      if (this.early) {
-        this.early.push(e);
+    /**
+     * Our recount moves its box; the end of another task (a broadcast task, a recount
+     * started elsewhere) is a notification.
+     */
+    _onTask(e) {
+      if (this._early) {
+        this._early.push(e);
         return;
       }
-      if (e.task !== this.task) {
-        if (e.phase === "end") {
-          new Notification({ title: "Tâche terminée", text: e.text ?? "", mode: e.ok ? "success" : "danger" }).display(4);
+      const isOurs = e.task === this._task;
+      if (!isOurs) {
+        const isEnd = e.phase === "end";
+        if (isEnd) {
+          const mode = e.ok ? "success" : "danger";
+          new Notification({ title: "Tâche terminée", text: e.text ?? "", mode }).display(4);
         }
         return;
       }
       if (e.phase === "step") {
-        this.progress.setText(e.text ?? "", e.percent ?? 0);
+        this._progress.setText(e.text ?? "", e.percent ?? 0);
       } else if (e.phase === "end") {
         if (e.ok) {
-          this.progress.setText(e.text ?? "", 100);
+          this._progress.setText(e.text ?? "", 100);
         } else {
-          this.progress.addError(e.text ?? "échec", 100);
+          this._progress.addError(e.text ?? "échec", 100);
         }
-        this.progress.done();
-        this.task = null;
-        this.progress = null;
+        this._progress.done();
+        this._task = null;
+        this._progress = null;
       }
     }
-    async logout() {
+    /**
+     * Ends the session, then reports the logout to the owner.
+     */
+    async _logout() {
       await server.logout();
       this.fire("logout", {});
     }
@@ -12381,15 +12422,21 @@
   __name(_NotesView, "NotesView");
   var NotesView = _NotesView;
   var _App = class _App extends Application {
+    // the whole page
+    /**
+     * The main view, then the login.
+     */
     constructor() {
       super({});
-      __publicField(this, "main", new VBox({ cls: "mainview" }));
-      this.setMainView(this.main);
-      this.showLogin();
+      __publicField(this, "_main", new VBox({ cls: "mainview" }));
+      this.setMainView(this._main);
+      this._showLogin();
     }
-    // the login dialog, over an empty page. Escape closes any dialog: it opens again
-    showLogin() {
-      this.main.clearContent();
+    /**
+     * The login dialog, over an empty page. Escape closes any dialog: it opens again.
+     */
+    _showLogin() {
+      this._main.clearContent();
       let logged = false;
       const form = new Form({ content: [
         new Label({ cls: "hint", text: "admin / admin-demo (tous les droits), reader / reader-demo (lecture seule)" }),
@@ -12406,7 +12453,7 @@
             await server.login(login, password);
             logged = true;
             dialog.close();
-            this.showNotes(login);
+            this._showNotes(login);
           } catch (e) {
             showError(e);
           }
@@ -12414,16 +12461,19 @@
       });
       dialog.on("close", () => {
         if (!logged) {
-          asap(() => this.showLogin());
+          asap(() => this._showLogin());
         }
       });
       dialog.show();
     }
-    showNotes(login) {
-      this.main.setContent(new NotesView({
+    /**
+     * The notes of the user, then the sockets of the live events and of the tasks.
+     */
+    _showNotes(login) {
+      this._main.setContent(new NotesView({
         flex: true,
         login,
-        logout: /* @__PURE__ */ __name(() => this.showLogin(), "logout")
+        logout: /* @__PURE__ */ __name(() => this._showLogin(), "logout")
       }));
       server.openSockets().catch(showError);
     }

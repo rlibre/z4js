@@ -14,29 +14,37 @@
  * that can be found in the LICENSE file or at https://opensource.org/licenses/MIT.
  **/
 
+// The main entry of z4js. The database drivers have their own paths, so that a bundle
+// embeds only the one imported: @r-libre/z4js/sqlite, @r-libre/z4js/postgresql.
+
 export { HttpError } from "./http-error";
 export { Logger, SecurityLog, SECURITY_EVENTS, LOG_LEVELS } from "./logger";
 export type { LogLevel, LoggerOptions, SecurityEvent, SecurityLogOptions } from "./logger";
 export { Shape, ShapeError, ObjectValidator } from "./shared/shape";
 export type { DateFormat } from "./shared/shape";
 export * from "./tools";
-export { Model, MigrationError, isInfraError } from "./model";
-export type { MigrateFailure, MigrateOptions, Db, DbRoot, DbTx } from "./model";
-export { Access, GroupsModel, UsersModel } from "./access";
+export { Database, MigrationError } from "./database";
+export type { DatabaseOptions, MigrateFailure, MigrateOptions } from "./database";
+export type { Db, DbRoot, DbTransaction, Dialect } from "./dialect";
+export { Model } from "./model";
+export type { ModelOptions } from "./model";
+export { Auth } from "./auth";
+export type { ApiKeyInfo, AuthOptions, Renewal, SessionTokens, StepUpVerifier } from "./auth";
+export type { Group, Identity, RotatedTokens, Session, SessionInfo, SessionStore, StoredSession, UserStore } from "./stores";
+export { UserManager } from "./user-manager";
+export type { UserManagerOptions } from "./user-manager";
+export { SessionManager } from "./session-manager";
+export type { SessionManagerOptions } from "./session-manager";
 export { hashPassword, verifyPassword, needsRehash } from "./password";
-export { Sessions, SessionsModel } from "./session";
-export type { SessionSettings, SessionOptions, SessionRateLimits, SessionUser, SessionTokens, StepUpVerifier } from "./session";
 export { RateLimiter } from "./ratelimit";
 export { Config, ConfigError } from "./config";
 export type { ConfigOptions, NumberOptions, FolderOptions, FileOptions } from "./config";
-export { sqlite, isSqlite, Query, Helper, TX_TIMEOUT_CODE } from "./sqlite";
-export type { SqliteDb, SqliteSql, SqliteTx, SqliteOptions, BeginOptions, Row, Result, ResultMeta } from "./sqlite";
 export { EndPoints, RouteGroup } from "./endpoints";
 export { Channel, WSocket, WSData, WSDataError } from "./ws";
 export type { WSHandler, WSMessageHandler, WSOptions, WSRouteDef } from "./ws";
 export type { Filter, Method, RouteDef, RouteInfo, RouteOptions } from "./endpoints";
-export type { Need } from "./access";
-export type { Binary, Ctx, Handler, RequestSession } from "./context";
+export type { Need } from "./rights";
+export type { Binary, Ctx, Handler } from "./context";
 export { Worker, Workers, WorkerHandle, Progress, runWorker } from "./workers";
 export { Tasks, MAX_TASK_TEXT } from "./tasks";
 export { UploadedFile } from "./uploads";

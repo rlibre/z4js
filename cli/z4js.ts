@@ -29,6 +29,7 @@ import { build } from "./build";
 import { dev } from "./dev";
 import { log } from "./log";
 
+// written on an unknown or missing command
 const USAGE = `usage: z4js <command> [options]
 
 commands:
@@ -47,20 +48,28 @@ commands:
 
 const command = process.argv[2];
 
+// runs the command; an error of any command is written on one line and sets the exit
+// code to 1, as does an unknown command (after the usage)
 try {
 	switch( command ) {
-		case "build":
+		case "build": {
 			await build( process.argv.slice( 3 ) );
 			break;
-
-		case "dev":
+		}
+		case "dev": {
 			await dev( process.argv.slice( 3 ) );
 			break;
-
+		}
 		case "apidoc": {
-			const { doc, warnings } = await apidoc( argValue( "project" ) ?? "tsconfig.json" );
-			warnings.forEach( w => console.error( "warning: " + w ) );
+			// the description and its warnings, the warnings on the error output
+			const project = argValue( "project" ) ?? "tsconfig.json";
+			const { doc, warnings } = await apidoc( project );
 
+			for( const warning of warnings ) {
+				console.error( "warning: " + warning );
+			}
+
+			// the JSON in the file given by --out, otherwise on the standard output
 			const json = JSON.stringify( doc, null, "\t" ) + "\n";
 			const out = argValue( "out" );
 			if( out ) {
@@ -69,19 +78,22 @@ try {
 			else {
 				process.stdout.write( json );
 			}
+
 			break;
 		}
-
-		case "log":
+		case "log": {
 			await log( argValue( "level" ) );
 			break;
-
-		default:
+		}
+		default: {
 			console.error( USAGE );
 			process.exitCode = 1;
+			break;
+		}
 	}
 }
 catch( e ) {
-	console.error( "z4js: " + ( e instanceof Error ? e.message : e ) );
+	const message = e instanceof Error ? e.message : e;
+	console.error( "z4js: " + message );
 	process.exitCode = 1;
 }

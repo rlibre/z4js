@@ -22,6 +22,7 @@ const ROOT = fileURLToPath( new URL( "..", import.meta.url ) );
 const TESTS = ROOT + "test/";
 const OUT = ROOT + "node_modules/.cache/z4js-test/";
 
+// the test files, filtered by the words of the command line; exits if none is left
 const words = process.argv.slice( 2 );
 const files = readdirSync( TESTS )
 	.filter( f => f.endsWith( ".test.ts" ) )
@@ -32,6 +33,7 @@ if( !files.length ) {
 	process.exit( 1 );
 }
 
+// a bundle per test file, in a cache emptied first
 rmSync( OUT, { recursive: true, force: true } );
 
 await build( {
@@ -42,10 +44,12 @@ await build( {
 	packages: "external",
 	platform: "node",
 	format: "esm",
-	target: "node22",
+	target: "node24",
 	sourcemap: true,
 	logLevel: "warning",
 } );
 
-const run = spawnSync( process.execPath, ["--enable-source-maps", "--test", ...files.map( f => OUT + f.replace( /\.ts$/, ".mjs" ) )], { stdio: "inherit" } );
+// node --test on the bundles; exits with its status
+const bundles = files.map( f => OUT + f.replace( /\.ts$/, ".mjs" ) );
+const run = spawnSync( process.execPath, ["--enable-source-maps", "--test", ...bundles], { stdio: "inherit" } );
 process.exit( run.status ?? 1 );

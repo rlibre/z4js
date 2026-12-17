@@ -17,6 +17,7 @@
 // HTTP error carrying a status code. The central error handler sends only the
 // status and the message; the cause (if any) is logged but never sent.
 
+// the standard text of each status
 const STATUS_TEXT: Record<number, string> = {
 	200: "OK",
 	201: "Created",
@@ -66,17 +67,23 @@ const STATUS_TEXT: Record<number, string> = {
 	511: "Network Authentication Required"
 };
 
-// standard text of a status ("Not Found"), "Error" if unknown
+/**
+ * Standard text of a status ("Not Found"), "Error" if unknown.
+ */
 export function statusText( code: number ): string {
 	return STATUS_TEXT[code] ?? "Error";
 }
 
-// an error that answers the request with its status and a short message
+/**
+ * An error that answers the request with its status and a short message.
+ */
 export class HttpError extends Error {
-	readonly code: number;
+	readonly code: number;	// HTTP status sent to the client
 
-	// message defaults to the standard text of the status
-	// cause is the original error: logged by the error handler, never sent to the client
+	/**
+	 * message defaults to the standard text of the status. cause is the original error:
+	 * logged by the error handler, never sent to the client.
+	 */
 	constructor( code: number, message?: string, options?: { cause?: unknown } ) {
 		super( message ?? statusText( code ), options );
 		this.name = "HttpError";

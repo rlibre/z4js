@@ -54,8 +54,9 @@ Config        what the deployment is (frozen, read once)
 Model         what the database must look like
 EndPoints     what a resource answers
 RouteGroup    who may reach it
-Access        what a user may do
-Sessions      who the user is
+Auth          who the user is, what he may do (sessions, rights, step-up)
+UserStore     where the users are (UserManager of z4js, or your own)
+SessionStore  where the sessions are (SessionManager of z4js, or your own)
 Workers       what runs beside the requests
 Logger        what happened
 ```
@@ -107,13 +108,17 @@ Refuse by default. Anything not explicitly allowed is refused.
 - A new resource goes in a **guarded** group unless it is meant to be public (login, health, signed webhooks).
 - Rights follow one convention: `resource/create`, `resource/read`, `resource/update`, `resource/delete`, nothing else. A business action takes the CRUD right it amounts to (an import creates: `notes/create`; an export reads: `notes/read`). Never invent an action such as `notes/import`.
 - Every route declares its right with `need`, which is required: one right, several (all required), a function for what a right cannot say (the owner of a record), or `null` for no right (`GET /me`, `/login`). A route without `need` is refused at its declaration.
-- `need` is checked with the `Access` given to the group (`RouteGroup.guarded( "/api", sessions.guard, access )`). Only `null` is accepted in an unprotected group, even for a function (which needs no `Access`): `need` is about the rights of a user, and there is no user there. A check made without a session (the signature of a webhook...) is a filter. Anything but `null` there is refused at startup.
+- `need` is checked with the `Auth` given to the group (`RouteGroup.guarded( "/api", auth )`). Only `null` is accepted in an unprotected group, even for a function (which needs no `Auth`): `need` is about the rights of a user, and there is no user there. A check made without a session (the signature of a webhook...) is a filter. Anything but `null` there is refused at startup.
 - A destructive or sensitive route adds the step-up filter:
 
 ```ts
-this.del( "/item/:id", this.on_delete, { need: "notes/delete", filter: Sessions.stepUp } );
+this.del( "/item/:id", this.on_delete, { need: "notes/delete", filter: Auth.stepUp } );
 ```
 
+- Give groups to a user with `auth.setGroups( actor, userId, groupIds )`, never by writing the store directly: it refuses a group whose rights the actor does not all hold, and logs the change.
+- Disabling an account or changing a password: call `auth.revokeUser( userId )` to end its sessions and API keys.
+- API keys (programs calling the API): z4js gives no route. Write them in the application around `auth.createKey`, `auth.keysOf` and `auth.revokeKey`, behind a `need` and `Auth.stepUp`. A key carries the rights of its user: a program that needs fewer rights gets a service account (a user of its own, with its groups), never a "scope". Refuse a key on a route where only a person may act with `ctx.session.kind === "key"`.
+- Users elsewhere (an existing table, LDAP): write a `UserStore` (4 methods) and keep `Auth`; never write your own guard, login route or token logic. Check a provider with `testUserStore` / `testSessionStore` of `@r-libre/z4js/testing`.
 - A public route that can be abused gets a `RateLimiter` filter.
 - Never weaken a default of the configuration (TLS, `trustProxy`, CORS) in code.
 
@@ -206,13 +211,19 @@ Never build SQL text by concatenation or template strings. A dynamic identifier 
 
 When updating from an object that came from a client, name the columns (`sql( changes, "title", "text" )`): they act as a whitelist.
 
-Use `Model.transaction( async ( ) => { ... } )` when several statements must succeed together (see below).
+Use `Database.main.transaction( async ( ) => { ... } )` when several statements must succeed together (see below).
 
 The data is touched only by its model: every query is a method of the `Model` subclass that owns the table (`notesModel.list( )`, `notesModel.get( id )`), written on `this.db`. A handler, a channel, a worker or the main never write SQL: they import the model and call it, so a query exists once.
 
 ```ts
 // models.ts
+import type { SqliteDb } from "@r-libre/z4js/sqlite";
+
 export class NotesModel extends Model<SqliteDb> {
+	constructor( ) {
+		super( "notes", { priority: 40 } );
+	}
+
 	async get( id: string ): Promise<Note> {
 		const [note] = await this.db`select * from notes where id = ${id}` as Note[];
 		return note ?? null;
@@ -226,15 +237,37 @@ const note = await notesModel.get( ctx.paramValue( "id", "uuid" ) );
 
 Data the application needs at the first start (accounts of a demo, reference rows) is written by a model, in its `onMigrate`: never by the main.
 
-Calls that must succeed together go in `Model.transaction`. The models called inside, and the functions they call, use the transaction through `this.db`: nothing is passed. A transaction opened inside another one is a savepoint of it. Never call `sql.begin`: the models would not see that transaction. Await everything inside the transaction: nothing started in it may outlive it (a promise not awaited, a timer), `this.db` refuses it.
+Calls that must succeed together go in a transaction of their database: `Database.main.transaction( fn )` (or `legacy.transaction( fn )` for another database). The models of that database called inside, and the functions they call, use the transaction through `this.db`: nothing is passed. A transaction opened inside another one is a savepoint of it. A transaction covers its own database only: a model of another database called inside works outside of it. Never call `sql.begin`: the models would not see that transaction. Await everything inside the transaction: nothing started in it may outlive it (a promise not awaited, a timer), `this.db` refuses it.
 
 ```ts
-await Model.transaction( async ( ) => {
+await Database.main.transaction( async ( ) => {
 	const order = await ordersModel.add( customer, lines );
 	await stockModel.reserve( lines );
 	await auditModel.log( "order.created", order.id );
 } );
 ```
+
+### Databases and drivers
+
+The connection is created by the driver of z4js, imported from its own path with a default export: changing database changes only the path. Never create it with `postgres( ... )` directly: `open` refuses a connection that does not carry the dialect of a z4js driver.
+
+```ts
+import database from "@r-libre/z4js/sqlite";        // or "@r-libre/z4js/postgresql", "@r-libre/z4js/mysql"
+const sql = database( join( config.data, "app.db" ), { exclusive: !config.debug } );
+await Database.main.open( sql );                      // in the main, after creating the stores (UserManager, SessionManager)
+```
+
+`open` takes the lock of the single instance, migrates every model of the database in one transaction, then validates them. A model belongs to `Database.main` unless it names another database: `super( "customers", { database: legacy } )`. A second database is declared at import, like a model: `export const legacy = new Database( "legacy", { readOnly: true } )`, opened with a read-only connection (`readOnly` option of the driver). Its models define no `onMigrate` (refused) and check in `onValidate` what they need. With Postgres, the real guarantee of a read-only database is a role without write grants.
+
+Postgres: TLS is required outside a loopback address (127.0.0.1, ::1; not `localhost`) or a Unix socket, and always verified (`ssl: true`, `"verify-full"` or `{ ca }`; `"require"`, `"allow"`, `"prefer"` are refused). The session is in UTC.
+
+MySQL / MariaDB: `database( "mysql://app@db.example.com/shop", { password: config.db.password, ca } )`. The password comes from a secret of the configuration, never from the URL, and the URL carries no option (both are refused). TLS is required outside a loopback address and always verified (`ca` for an authority of its own). The session is in UTC.
+
+- MySQL commits each `create table` / `alter table` by itself: write `onMigrate` so that it can be played again from any state (it inspects the real state anyway). `Database.check` and `maxTransactionMs` are refused.
+- MySQL has no `returning`: after an insert, read `lastInsertRowid`, or generate the id in the model (UUID).
+- Write `undefined` nowhere in a query: it is refused. Use `null`.
+- Dates: keep `datetimeZone` to its default, `"UTC"`. Set it only for an old database whose `DATETIME` columns hold local times. With another zone, a `Date` parameter is written in that zone whatever its column: `TIMESTAMP` and `DATE` columns are then written as text (`"YYYY-MM-DD"`, `"YYYY-MM-DD HH:MM:SS.mmm"` in UTC).
+- Start every statement of a transaction before it ends, and await it: one started after the end of its transaction is refused.
 
 ---
 
@@ -302,7 +335,7 @@ this.log.warn( "mail.retry", { attempt } );
 - Data goes in the object, never in the event name.
 - Use the logger of the application, `Logger.app` (created once by the main with `Logger.create`): never pass a logger around. The line of each request (with its id) is written by z4js.
 - Never log a password, a token, a secret or a full request body.
-- Security events go to the `SecurityLog`, from its closed list. Add an event with `extraEvents` rather than logging security facts in the normal log. It is required: the main creates it once (`SecurityLog.create( { file: config.securityLog.file } )`) before `Access` and `Sessions`, and it is read with `SecurityLog.app`.
+- Security events go to the `SecurityLog`, from its closed list. Add an event with `extraEvents` rather than logging security facts in the normal log. It is required: the main creates it once (`SecurityLog.create( { file: config.securityLog.file } )`) before `Auth`, and it is read with `SecurityLog.app`.
 - Do not log in the database.
 
 ---
@@ -312,7 +345,9 @@ this.log.warn( "mail.retry", { attempt } );
 A `Channel` notes its endpoints, and is mounted in a group like an `EndPoints` object.
 
 - In a guarded group, the client gets a ticket by a `POST` on the endpoint, then opens the socket with `?ticket=`. Do not invent another authentication for sockets.
-- `socket.user` is the user of the ticket. Check rights in `onOpen` when the endpoint needs one.
+- `socket.user` is the identity of the session of the ticket, for the whole life of the socket. Declare the right of the endpoint with `need` (checked before the ticket is given); when sending something a removed right should stop, check `await socket.hasRight( right )` at send time, never `socket.user.groups`.
+- When an open socket must follow a change of rights, give the endpoint a lease (`leaseMinutes`); the client renews it with `"\0z4:renew <token>"` (`renewIn` tells when). Text messages starting with `\0` belong to z4js: never use that prefix in the messages of the application.
+- The end of a session closes its sockets (1008): do not track sessions in the channel. Sensitive actions go through HTTP (no filter nor step-up on messages).
 - `data.json` throws on invalid JSON and closes the socket with 1007: do not wrap it.
 - Messages of one socket arrive in order, one at a time: no locking needed for per-socket state.
 - To push events, keep the open sockets in the channel and give it a method (`notify`) the `EndPoints` call.
@@ -364,7 +399,7 @@ Never build a mutex name from data (an id per item): names are never freed and l
 - Every class has a comment just above it that says what it is for.
 - No duplicated code: before writing a helper, a list or a regular expression, look in `z4js` (`tools.ts` first) and in the application.
 - A list of values is written once; types and tables derive from it.
-- No global variable without thought. Models and the `Access` functions are the expected exceptions.
+- No global variable without thought. Models (`UserManager` included) and databases are the expected exceptions.
 - A departure from these rules is explained by a comment at that place.
 
 ---

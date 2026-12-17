@@ -1,7 +1,7 @@
 {
 	"name": "@r-libre/z4js",
 	"version": "1.0.10",
-	"description": "Backend framework: TypeScript sources, Postgres or SQLite, secure by design.",
+	"description": "Backend framework: TypeScript sources, Postgres, SQLite or MySQL, secure by design.",
 	"license": "MIT",
 	"author": "Etienne Cochard",
 	"repository": {
@@ -11,9 +11,16 @@
 	"homepage": "https://github.com/rlibre/z4js",
 	"type": "module",
 	"sideEffects": false,
+	"engines": {
+		"node": ">=24.10"
+	},
 	"exports": {
 		".": "./src/index.ts",
 		"./shape": "./src/shared/shape.ts",
+		"./sqlite": "./src/sqlite.ts",
+		"./postgresql": "./src/postgresql.ts",
+		"./mysql": "./src/mysql.ts",
+		"./testing": "./src/testing.ts",
 		"./iconv-lite": "./src/iconv-lite.ts",
 		"./mime-db": "./src/mime-db.json"
 	},
@@ -27,7 +34,7 @@
 		"aicontext.md"
 	],
 	"scripts": {
-		"build": "esbuild cli/z4js.ts --bundle --platform=node --format=esm --target=node22 --charset=utf8 --keep-names --external:typescript --external:esbuild --outdir=bin --log-level=warning",
+		"build": "esbuild cli/z4js.ts --bundle --platform=node --format=esm --target=node24 --charset=utf8 --keep-names --external:typescript --external:esbuild --outdir=bin --log-level=warning",
 		"prepack": "npm run build",
 		"build-publish": "deno run --allow-all ./publish.ts",
 		"typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.shared.json --noEmit",
@@ -38,19 +45,23 @@
 		"@fastify/busboy": "^3.2.2",
 		"esbuild": "^0.28.0",
 		"express": "^5.1.0",
-		"postgres": "^3.4.0",
 		"ws": "^8.22.0"
 	},
 	"devDependencies": {
 		"@types/express": "^5.0.0",
-		"@types/node": "^22.0.0",
+		"@types/node": "^24.19.5",
 		"@types/ws": "^8.18.2",
+		"postgres": "^3.4.0",
 		"typescript": "^5.6.0"
 	},
 	"peerDependencies": {
+		"postgres": "^3.4.0",
 		"typescript": ">=5.0"
 	},
 	"peerDependenciesMeta": {
+		"postgres": {
+			"optional": true
+		},
 		"typescript": {
 			"optional": true
 		}

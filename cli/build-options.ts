@@ -27,15 +27,28 @@ import { diagnosticsPlugin } from "./diagnostics";
 
 export type BuildMode = "production" | "debug" | "dev";
 
+/**
+ * The date of the day as yymmdd, the value of VERSION_ID.
+ */
 function versionId( ): string {
 	const now = new Date( );
 	const pad = ( value: number ) => String( value ).padStart( 2, "0" );
-	return `${pad( now.getFullYear( ) - 2000 )}${pad( now.getMonth( ) + 1 )}${pad( now.getDate( ) )}`;
+
+	const year = pad( now.getFullYear( ) - 2000 );
+	const month = pad( now.getMonth( ) + 1 );
+	const day = pad( now.getDate( ) );
+	return `${year}${month}${day}`;
 }
 
+/**
+ * The esbuild options of a build in the given mode: the defaults of z4js, then the
+ * "esbuild" object of the configuration. extraPlugins run after the copy and the
+ * diagnostics plugins.
+ */
 export function createBuildOptions( config: BuildConfig, mode: BuildMode, extraPlugins: Plugin[] = [] ): BuildOptions {
 	const production = mode === "production";
 
+	// the defaults of z4js: a Node bundle, minified without source map in production
 	const defaults: BuildOptions = {
 		absWorkingDir: config.root,
 		entryPoints: config.entryPoints,
@@ -45,7 +58,7 @@ export function createBuildOptions( config: BuildConfig, mode: BuildMode, extraP
 		keepNames: true,
 		platform: "node",
 		format: config.package.type === "module" ? "esm" : "cjs",
-		target: "node20",
+		target: "node24",
 		minify: production,
 		sourcemap: production ? false : "linked",
 		logLevel: "silent",
@@ -62,6 +75,7 @@ export function createBuildOptions( config: BuildConfig, mode: BuildMode, extraP
 		],
 	};
 
+	// the native options of the configuration win over the defaults
 	const merged: BuildOptions = { ...defaults, ...config.esbuild };
 
 	// the dev command finds the output to run in the metafile

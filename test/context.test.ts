@@ -6,65 +6,160 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { Channel, EndPoints, HttpError, RouteGroup } from "../src/index";
-import type { Access, Binary, Ctx } from "../src/index";
+import type { Auth, Binary, Ctx } from "../src/index";
 import { startServer, tempDir } from "./helpers";
 
 // what happened, in order, for the request being tested
 const steps: string[] = [];
 
-// an Access that grants every right but "x/denied", and notes what it was asked
-const access = {
-	userHasAccess: async ( _user: unknown, right: string ) => {
+// an Auth whose guard opens a session for any request, and which grants every right
+// but "x/denied", noting what it was asked
+const auth = {
+	/**
+	 * Opens a session for any request.
+	 */
+	guard( req: any, _res: unknown, next: ( ) => void ) {
+		req.session = { id: "s1", user: { id: "u1", login: "bob", groups: [] }, stepUpUntil: 0 };
+		next( );
+	},
+
+	/**
+	 * Notes the right asked; grants it unless it is "x/denied".
+	 */
+	async hasRight( _user: unknown, right: string ) {
 		steps.push( `need ${right}` );
 		return right !== "x/denied";
 	},
-} as unknown as Access;
-
-// a guard that opens a session for any request
-const guard = ( req: any, _res: unknown, next: ( ) => void ) => {
-	req.session = { id: "s1", user: { id: "u1", login: "bob", grps: [] }, stepUpUntil: 0 };
-	next( );
-};
+} as unknown as Auth;
 
 const file = join( tempDir( ), "file.txt" );
 writeFileSync( file, "content of the file" );
 
-const filter = ( name: string ) => ( ) => { steps.push( `filter ${name}` ); };
+/**
+ * A filter that notes its name in the steps.
+ */
+function filter( name: string ) {
+	return ( ) => {
+		steps.push( `filter ${name}` );
+	};
+}
 
-// routes of the tests
+/**
+ * A filter that refuses with 418.
+ */
+function refuse418( ) {
+	throw new HttpError( 418 );
+}
+
+/**
+ * A filter that tries to answer, which is refused.
+ */
+function answerInFilter( ctx: Ctx ) {
+	return ctx.ok( );
+}
+
+/**
+ * Routes of the tests, without guard.
+ */
 class TestEP extends EndPoints {
+	/**
+	 * Declares the routes.
+	 */
 	constructor( ) {
 		super( );
 		this.get( "/json", this.on_json, { need: null } );
 		this.get( "/empty", ( ) => { }, { need: null } );
-		this.get( "/nocontent", ( ctx: Ctx ) => { ctx.status( 204 ); }, { need: null } );
-		this.get( "/twice", ( ctx: Ctx ) => { ctx.ok( ); ctx.ok( ); }, { need: null } );
-		this.get( "/bin", ( ctx: Ctx<Binary> ) => ctx.addHeader( "X-Test", "1" ).send( Buffer.from( [1, 2, 3] ), "application/octet-stream" ), { need: null } );
-		this.get( "/download", ( ctx: Ctx<Binary> ) => ctx.download( file, "été.txt" ), { need: null } );
-		this.get( "/missing", ( ctx: Ctx<Binary> ) => ctx.download( file + ".none", "x.txt" ), { need: null } );
-		this.post( "/body", ( ctx: Ctx ) => ctx.json( { raw: ctx.rawBody, header: ctx.header( "x-test" ), session: ctx.session ?? null } ), { need: null } );
+		this.get( "/nocontent", this.on_nocontent, { need: null } );
+		this.get( "/twice", this.on_twice, { need: null } );
+		this.get( "/bin", this.on_bin, { need: null } );
+		this.get( "/download", this.on_download, { need: null } );
+		this.get( "/missing", this.on_missing, { need: null } );
+		this.post( "/body", this.on_body, { need: null } );
 	}
 
+	/**
+	 * A JSON object with the status 201.
+	 */
 	on_json( ctx: Ctx<{ a: number }> ) {
 		ctx.status( 201 ).json( { a: 1 } );
 	}
-}
 
-// routes behind the guard
-class GuardedEP extends EndPoints {
-	constructor( ) {
-		super( );
-		const handler = ( ctx: Ctx ) => { steps.push( "handler" ); ctx.json( { user: ctx.session.user.login } ); };
-		this.get( "/granted", handler, { need: ["a/read", "b/read"], filter: [filter( "1" ), filter( "2" )] } );
-		this.get( "/denied", handler, { need: "x/denied", filter: filter( "1" ) } );
-		this.get( "/refused-by-filter", handler, { need: null, filter: ( ) => { throw new HttpError( 418 ); } } );
-		this.get( "/filter-answers", handler, { need: null, filter: ( ctx: Ctx ) => ctx.ok( ) } );
-		this.get( "/fn", handler, { need: ctx => ctx.queryValue( "ok", "boolean" ) } );
+	/**
+	 * Sets the status 204, sends nothing.
+	 */
+	on_nocontent( ctx: Ctx ) {
+		ctx.status( 204 );
+	}
+
+	/**
+	 * Answers twice: the second one throws.
+	 */
+	on_twice( ctx: Ctx ) {
+		ctx.ok( );
+		ctx.ok( );
+	}
+
+	/**
+	 * Three bytes, with a header.
+	 */
+	on_bin( ctx: Ctx<Binary> ) {
+		return ctx.addHeader( "X-Test", "1" ).send( Buffer.from( [1, 2, 3] ), "application/octet-stream" );
+	}
+
+	/**
+	 * The test file, as an attachment.
+	 */
+	on_download( ctx: Ctx<Binary> ) {
+		return ctx.download( file, "été.txt" );
+	}
+
+	/**
+	 * A file that does not exist.
+	 */
+	on_missing( ctx: Ctx<Binary> ) {
+		return ctx.download( file + ".none", "x.txt" );
+	}
+
+	/**
+	 * What the request carries: its raw body, a header, its session.
+	 */
+	on_body( ctx: Ctx ) {
+		return ctx.json( { raw: ctx.rawBody, header: ctx.header( "x-test" ), session: ctx.session ?? null } );
 	}
 }
 
-// WebSocket endpoints: their need is checked when the ticket is asked
+/**
+ * Routes behind the guard.
+ */
+class GuardedEP extends EndPoints {
+	/**
+	 * Declares the routes, all on the same handler.
+	 */
+	constructor( ) {
+		super( );
+		this.get( "/granted", this.on_user, { need: ["a/read", "b/read"], filter: [filter( "1" ), filter( "2" )] } );
+		this.get( "/denied", this.on_user, { need: "x/denied", filter: filter( "1" ) } );
+		this.get( "/refused-by-filter", this.on_user, { need: null, filter: refuse418 } );
+		this.get( "/filter-answers", this.on_user, { need: null, filter: answerInFilter } );
+		this.get( "/fn", this.on_user, { need: ctx => ctx.queryValue( "ok", "boolean" ) } );
+	}
+
+	/**
+	 * Notes its step, answers the login of the session.
+	 */
+	on_user( ctx: Ctx ) {
+		steps.push( "handler" );
+		ctx.json( { user: ctx.session.user.login } );
+	}
+}
+
+/**
+ * WebSocket endpoints: their need is checked when the ticket is asked.
+ */
 class TestChannel extends Channel {
+	/**
+	 * Declares the endpoints.
+	 */
 	constructor( ) {
 		super( );
 		this.route( "/granted", ( ) => { }, { need: "a/read" } );
@@ -72,29 +167,42 @@ class TestChannel extends Channel {
 	}
 }
 
-const server = await startServer( [
-	RouteGroup.unprotected( "/open" ).add( "/", new TestEP( ) ),
-	RouteGroup.guarded( "/api", guard, access ).add( "/", new GuardedEP( ) ).add( "/ws", new TestChannel( ) ),
-] );
+const open = RouteGroup.unprotected( "/open" ).add( "/", new TestEP( ) );
+const api = RouteGroup.guarded( "/api", auth ).add( "/", new GuardedEP( ) ).add( "/ws", new TestChannel( ) );
+const server = await startServer( [open, api] );
 
 describe( "declaration", ( ) => {
 	it( "refuses a route without need", ( ) => {
+		/**
+		 * A route without need.
+		 */
 		class NoNeed extends EndPoints {
+			/**
+			 * Declares the route: throws.
+			 */
 			constructor( ) {
 				super( );
 				this.get( "/x", ( ) => { }, {} as any );
 			}
 		}
+
 		assert.throws( ( ) => new NoNeed( ), /need expected/ );
 	} );
 
 	it( "refuses an empty list of rights", ( ) => {
+		/**
+		 * A route with an empty list of rights.
+		 */
 		class Empty extends EndPoints {
+			/**
+			 * Declares the route: throws.
+			 */
 			constructor( ) {
 				super( );
 				this.get( "/x", ( ) => { }, { need: [] } );
 			}
 		}
+
 		assert.throws( ( ) => new Empty( ), /invalid need/ );
 	} );
 
@@ -103,18 +211,25 @@ describe( "declaration", ( ) => {
 	} );
 
 	it( "refuses a WebSocket endpoint without need, or with a right in an unprotected group", ( ) => {
+		/**
+		 * A WebSocket endpoint without need.
+		 */
 		class NoNeed extends Channel {
+			/**
+			 * Declares the endpoint: throws.
+			 */
 			constructor( ) {
 				super( );
 				this.route( "/x", ( ) => { }, {} as any );
 			}
 		}
+
 		assert.throws( ( ) => new NoNeed( ), /need expected/ );
 		assert.throws( ( ) => RouteGroup.unprotected( "/bad" ).add( "/", new TestChannel( ) ), /is unprotected/ );
 	} );
 
-	it( "refuses a guarded group without access", ( ) => {
-		assert.throws( ( ) => RouteGroup.guarded( "/bad", guard, null ), /guard and access expected/ );
+	it( "refuses a guarded group without auth", ( ) => {
+		assert.throws( ( ) => RouteGroup.guarded( "/bad", null ), /auth expected/ );
 	} );
 } );
 
@@ -136,13 +251,15 @@ describe( "way of a request", ( ) => {
 
 	it( "a filter refuses by throwing", async ( ) => {
 		steps.length = 0;
-		assert.equal( ( await server.call( "GET", "/api/refused-by-filter" ) ).status, 418 );
+		const r = await server.call( "GET", "/api/refused-by-filter" );
+		assert.equal( r.status, 418 );
 		assert.deepEqual( steps, [] );
 	} );
 
 	it( "a filter cannot answer: server error, the handler does not run", async ( ) => {
 		steps.length = 0;
-		assert.equal( ( await server.call( "GET", "/api/filter-answers" ) ).status, 500 );
+		const r = await server.call( "GET", "/api/filter-answers" );
+		assert.equal( r.status, 500 );
 		assert.deepEqual( steps, [] );
 	} );
 
@@ -150,12 +267,17 @@ describe( "way of a request", ( ) => {
 		const granted = await server.call( "POST", "/api/ws/granted" );
 		assert.equal( granted.status, 200 );
 		assert.ok( granted.body.ticket );
-		assert.equal( ( await server.call( "POST", "/api/ws/denied" ) ).status, 403 );
+
+		const denied = await server.call( "POST", "/api/ws/denied" );
+		assert.equal( denied.status, 403 );
 	} );
 
 	it( "a need function decides alone", async ( ) => {
-		assert.equal( ( await server.call( "GET", "/api/fn?ok=1" ) ).status, 200 );
-		assert.equal( ( await server.call( "GET", "/api/fn?ok=0" ) ).status, 403 );
+		const allowed = await server.call( "GET", "/api/fn?ok=1" );
+		assert.equal( allowed.status, 200 );
+
+		const refused = await server.call( "GET", "/api/fn?ok=0" );
+		assert.equal( refused.status, 403 );
 	} );
 } );
 
@@ -170,7 +292,9 @@ describe( "answers", ( ) => {
 		const empty = await server.call( "GET", "/open/empty" );
 		assert.equal( empty.status, 200 );
 		assert.equal( empty.text, "" );
-		assert.equal( ( await server.call( "GET", "/open/nocontent" ) ).status, 204 );
+
+		const noContent = await server.call( "GET", "/open/nocontent" );
+		assert.equal( noContent.status, 204 );
 	} );
 
 	it( "the second answer throws, the first one is kept", async ( ) => {
@@ -192,7 +316,9 @@ describe( "answers", ( ) => {
 		assert.equal( r.status, 200 );
 		assert.equal( r.text, "content of the file" );
 		assert.match( r.headers.get( "content-disposition" ), /attachment/ );
-		assert.equal( ( await server.call( "GET", "/open/missing" ) ).status, 404 );
+
+		const missing = await server.call( "GET", "/open/missing" );
+		assert.equal( missing.status, 404 );
 	} );
 
 	it( "reads the request: body, header, no session without guard", async ( ) => {
@@ -201,14 +327,19 @@ describe( "answers", ( ) => {
 	} );
 } );
 
-// never called: checked by the compiler (npm run typecheck)
+/**
+ * Never called: checked by the compiler (npm run typecheck).
+ */
 export function types( ctx: Ctx<{ a: number }>, bin: Ctx<Binary>, any: Ctx ) {
+	// accepted: typed values, the answer of the type, a Ctx<Binary> that sends
 	const state: "open" | "closed" = ctx.queryValue( "state", "enum", { values: ["open", "closed"] } );
 	const ids: number[] = ctx.queryValue( "ids", "integer[]" );
 	ctx.json( { a: 1 } );
 	bin.send( "x", "text/plain" );
-	void state; void ids;
+	void state;
+	void ids;
 
+	// refused by the compiler
 	// @ts-expect-error enum without values
 	ctx.queryValue( "state", "enum" );
 	// @ts-expect-error not the type of the answer

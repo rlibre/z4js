@@ -9,64 +9,81 @@ import type { Note, TaskEvent } from "./server";
 
 import "./main.scss";
 
+/**
+ * Shows the message of an error in a box.
+ */
 function showError( e: unknown ) {
 	MessageBox.show( e instanceof Error ? e.message : String( e ) );
 }
 
-// :: NOTES ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+// ### Notes ####################################################################
 
+/**
+ * The events of the notes view.
+ */
 interface NotesViewEvents extends ComponentEvents {
-	logout: CoreEvent;
+	logout: CoreEvent;	// the user logged out
 }
 
+/**
+ * The properties of the notes view.
+ */
 interface NotesViewProps extends ComponentProps {
-	login: string;
-	logout?: EventCallback<CoreEvent>;
+	login: string;						// the logged user
+	logout?: EventCallback<CoreEvent>;	// called on the logout
 }
 
-// the notes of the logged user: list, add, delete, word count (direct, or as a task
-// whose progress is shown); reports the logout
+/**
+ * The notes of the logged user: list, add, delete, word count (direct, or as a task
+ * whose progress is shown); reports the logout.
+ */
 class NotesView extends VBox<NotesViewProps, NotesViewEvents> {
+	// the children used after the construction
 	declare refs: {
-		stats: Label,
-		form: Form,
-		title: TextEdit,
-		text: TextArea,
-		list: VBox,
-		files: FileDialog,
+		stats: Label,			// the result of the word count
+		form: Form,				// the new note
+		title: TextEdit,		// its title
+		text: TextArea,			// its text
+		list: VBox,				// the notes
+		files: FileDialog,		// the file picker of the import
 	};
 
-	// the recount task in progress and its box, null when none
-	private task: string = null;
-	private progress: ProgressionBox = null;
+	private _task: string = null;				// the recount task in progress, null when none
+	private _progress: ProgressionBox = null;	// its box, null when none
 
 	// task messages received while the recount request runs: the worker may report
 	// before the answer gives the id. null when no request runs
-	private early: TaskEvent[] = null;
+	private _early: TaskEvent[] = null;
 
+	/**
+	 * Builds the toolbar, the form of a new note and the list, then follows the global
+	 * messages.
+	 */
 	constructor( props: NotesViewProps ) {
+		// the logout event, from the props
 		super( props );
 		this.mapPropEvents( props, "logout" );
 
+		// the toolbar, the form and the list
 		this.setContent( [
 			new HBox( { cls: "toolbar", content: [
 				new Label( { text: `Connecté en tant que ${props.login}` } ),
 				new Flex( ),
 				this.refs.stats = new Label( { cls: "stats" } ),
-				new Button( { label: "Compter les mots", click: ( ) => this.count( ) } ),
-				new Button( { label: "Recompter (tâche)", click: ( ) => this.recount( ) } ),
-				new Button( { label: "Déconnexion", click: ( ) => this.logout( ) } ),
+				new Button( { label: "Compter les mots", click: ( ) => this._count( ) } ),
+				new Button( { label: "Recompter (tâche)", click: ( ) => this._recount( ) } ),
+				new Button( { label: "Déconnexion", click: ( ) => this._logout( ) } ),
 			] } ),
 
 			this.refs.form = new Form( { cls: "create", content: [
 				this.refs.title = new TextEdit( { label: "Titre", name: "title", type: "text", value: "" } ),
 				this.refs.text = new TextArea( { label: "Texte" } ),
 				new HBox( { content: [
-					new Button( { label: "Ajouter la note", click: ( ) => this.add( ) } ),
+					new Button( { label: "Ajouter la note", click: ( ) => this._add( ) } ),
 					new Button( { label: "Importer un fichier texte", click: ( ) => this.refs.files.showDialog( ) } ),
 				] } ),
 				// the file picker of the browser, hidden: the button above opens it
-				this.refs.files = new FileDialog( { accept: ".txt,text/plain", callback: files => this.importFile( files[0] ) } ),
+				this.refs.files = new FileDialog( { accept: ".txt,text/plain", callback: files => this._importFile( files[0] ) } ),
 			] } ),
 
 			this.refs.list = new VBox( { cls: "list" } ),
@@ -75,33 +92,46 @@ class NotesView extends VBox<NotesViewProps, NotesViewEvents> {
 		// a note was created or deleted, here or by another user; a task progressed
 		this.onGlobalEvent( ev => {
 			if( ev.msg.startsWith( "note." ) ) {
-				this.refresh( ).catch( showError );
+				this._refresh( ).catch( showError );
 			}
 			else if( ev.msg.startsWith( "task." ) ) {
-				this.onTask( ev.params as TaskEvent );
+				this._onTask( ev.params as TaskEvent );
 			}
 		} );
 
-		this.refresh( ).catch( showError );
+		// the notes, at once
+		this._refresh( ).catch( showError );
 	}
 
-	private async refresh( ) {
+	/**
+	 * Rebuilds the list from the notes of the backend; throws when the call fails.
+	 */
+	private async _refresh( ) {
+		// the notes of the backend
 		const notes = await server.call<Note[]>( "GET", "/api/notes/all" );
 
-		this.refs.list.setContent( notes.map( note => new HBox( { cls: "note", content: [
+		// a row per note: title, author, delete button
+		const rows = notes.map( note => new HBox( { cls: "note", content: [
 			new Label( { cls: "title", text: note.title } ),
 			new Label( { cls: "author", text: `par ${note.author}` } ),
 			new Flex( ),
-			new Button( { label: "Supprimer", click: ( ) => this.remove( note ) } ),
-		] } ) ) );
+			new Button( { label: "Supprimer", click: ( ) => this._remove( note ) } ),
+		] } ) );
+
+		this.refs.list.setContent( rows );
 	}
 
-	// the text is read from the TextArea itself: in x4js 2.3.8, TextArea does not pass
-	// its name to its textarea, so Form.getValues( ) does not see it
-	private async add( ) {
+	/**
+	 * Adds the note of the form, then empties the form. The text is read from the
+	 * TextArea itself: in x4js 2.3.8, TextArea does not pass its name to its textarea, so
+	 * Form.getValues( ) does not see it.
+	 */
+	private async _add( ) {
+		// the title and the text
 		const { title } = this.refs.form.getValues( );
 		const text = this.refs.text.getText( );
 
+		// sent, then the form emptied; an error is shown
 		try {
 			await server.call( "POST", "/api/notes/create", { title, text } );
 			this.refs.title.setValue( "" );
@@ -112,15 +142,20 @@ class NotesView extends VBox<NotesViewProps, NotesViewEvents> {
 		}
 	}
 
-	// a text file becomes a note, titled by its name: sent as multipart (field "file")
-	private async importFile( file: File ) {
+	/**
+	 * A text file becomes a note, titled by its name: sent as multipart (field "file").
+	 */
+	private async _importFile( file: File ) {
+		// returns when no file was chosen
 		if( !file ) {
 			return;
 		}
 
+		// the multipart body
 		const form = new FormData( );
 		form.append( "file", file );
 
+		// sent; an error is shown
 		try {
 			await server.call( "POST", "/api/notes/import", form );
 		}
@@ -129,8 +164,11 @@ class NotesView extends VBox<NotesViewProps, NotesViewEvents> {
 		}
 	}
 
-	// the backend asks for a step-up: server.call asks the password again
-	private async remove( note: Note ) {
+	/**
+	 * Deletes the note. The backend asks for a step-up: server.call asks the password
+	 * again.
+	 */
+	private async _remove( note: Note ) {
 		try {
 			await server.call( "DELETE", `/api/notes/item/${note.id}` );
 		}
@@ -139,99 +177,130 @@ class NotesView extends VBox<NotesViewProps, NotesViewEvents> {
 		}
 	}
 
-	private async count( ) {
+	/**
+	 * Counts the words by the worker, shown in the toolbar.
+	 */
+	private async _count( ) {
 		try {
-			const r = await server.call<{ notes: number, words: number, by: string }>( "GET", "/api/notes/stats" );
-			this.refs.stats.setText( `${r.notes} notes, ${r.words} mots (worker ${r.by})` );
+			const stats = await server.call<{ notes: number, words: number, by: string }>( "GET", "/api/notes/stats" );
+			this.refs.stats.setText( `${stats.notes} notes, ${stats.words} mots (worker ${stats.by})` );
 		}
 		catch( e ) {
 			showError( e );
 		}
 	}
 
-	// the same count as a task of the worker: the answer gives its id, the progress
-	// comes as global messages (onTask)
-	private async recount( ) {
-		this.early = [];
+	/**
+	 * The same count as a task of the worker: the answer gives its id, the progress
+	 * comes as global messages (_onTask).
+	 */
+	private async _recount( ) {
+		// the task messages that come before the answer are kept
+		this._early = [];
 
+		// the task and its box; an error is shown
 		try {
 			const { task } = await server.call<{ task: string }>( "POST", "/api/notes/recount" );
-			this.task = task;
-			this.progress = new ProgressionBox( "Comptage des mots" );
-			this.progress.show( );
+			this._task = task;
+			this._progress = new ProgressionBox( "Comptage des mots" );
+			this._progress.show( );
 		}
 		catch( e ) {
 			showError( e );
 		}
 
-		const early = this.early;
-		this.early = null;
-		early.forEach( e => this.onTask( e ) );
+		// then the messages kept meanwhile
+		const early = this._early;
+		this._early = null;
+		early.forEach( e => this._onTask( e ) );
 	}
 
-	// our recount moves its box; the end of another task (a broadcast task,
-	// a recount started elsewhere) is a notification
-	private onTask( e: TaskEvent ) {
-		if( this.early ) {
-			this.early.push( e );
+	/**
+	 * Our recount moves its box; the end of another task (a broadcast task, a recount
+	 * started elsewhere) is a notification.
+	 */
+	private _onTask( e: TaskEvent ) {
+		// returns at once while the recount request runs: kept for later
+		if( this._early ) {
+			this._early.push( e );
 			return;
 		}
 
-		if( e.task !== this.task ) {
-			if( e.phase === "end" ) {
-				new Notification( { title: "Tâche terminée", text: e.text ?? "", mode: e.ok ? "success" : "danger" } ).display( 4 );
+		// returns for another task, shown only at its end, as a notification
+		const isOurs = e.task === this._task;
+		if( !isOurs ) {
+			const isEnd = e.phase === "end";
+			if( isEnd ) {
+				const mode = e.ok ? "success" : "danger";
+				new Notification( { title: "Tâche terminée", text: e.text ?? "", mode } ).display( 4 );
 			}
+
 			return;
 		}
 
+		// our recount: a step moves the box, the end closes it
 		if( e.phase === "step" ) {
-			this.progress.setText( e.text ?? "", e.percent ?? 0 );
+			this._progress.setText( e.text ?? "", e.percent ?? 0 );
 		}
 		else if( e.phase === "end" ) {
 			if( e.ok ) {
-				this.progress.setText( e.text ?? "", 100 );
+				this._progress.setText( e.text ?? "", 100 );
 			}
 			else {
-				this.progress.addError( e.text ?? "échec", 100 );
+				this._progress.addError( e.text ?? "échec", 100 );
 			}
 
-			this.progress.done( );
-			this.task = null;
-			this.progress = null;
+			this._progress.done( );
+			this._task = null;
+			this._progress = null;
 		}
 	}
 
-	private async logout( ) {
+	/**
+	 * Ends the session, then reports the logout to the owner.
+	 */
+	private async _logout( ) {
 		await server.logout( );
 		this.fire( "logout", {} );
 	}
 }
 
-// :: APPLICATION ::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::::
+// ### Application ##############################################################
 
-// owns the views and decides what their events mean. setMainView is called once:
-// the main view takes the whole page and the screens change its content
+/**
+ * Owns the views and decides what their events mean. setMainView is called once:
+ * the main view takes the whole page and the screens change its content.
+ */
 class App extends Application {
-	private readonly main = new VBox( { cls: "mainview" } );
+	private readonly _main = new VBox( { cls: "mainview" } );	// the whole page
 
+	/**
+	 * The main view, then the login.
+	 */
 	constructor( ) {
 		super( {} );
-		this.setMainView( this.main );
-		this.showLogin( );
+		this.setMainView( this._main );
+		this._showLogin( );
 	}
 
-	// the login dialog, over an empty page. Escape closes any dialog: it opens again
-	private showLogin( ) {
-		this.main.clearContent( );
+	/**
+	 * The login dialog, over an empty page. Escape closes any dialog: it opens again.
+	 */
+	private _showLogin( ) {
+		// an empty page
+		this._main.clearContent( );
 
+		// true once logged: the closing of the dialog then does not open it again
 		let logged = false;
 
+		// the form, filled with the admin account
 		const form = new Form( { content: [
 			new Label( { cls: "hint", text: "admin / admin-demo (tous les droits), reader / reader-demo (lecture seule)" } ),
 			new TextEdit( { label: "Identifiant", name: "login", type: "text", value: "admin" } ),
 			new TextEdit( { label: "Mot de passe", name: "password", type: "password", value: "admin-demo" } ),
 		] } );
 
+		// OK opens the session, then the notes; an error is shown, the dialog stays
 		const dialog = new Dialog( {
 			title: "Connexion",
 			form,
@@ -243,7 +312,7 @@ class App extends Application {
 					await server.login( login, password );
 					logged = true;
 					dialog.close( );
-					this.showNotes( login );
+					this._showNotes( login );
 				}
 				catch( e ) {
 					showError( e );
@@ -251,20 +320,24 @@ class App extends Application {
 			},
 		} );
 
+		// closed without a session: opens again
 		dialog.on( "close", ( ) => {
 			if( !logged ) {
-				asap( ( ) => this.showLogin( ) );
+				asap( ( ) => this._showLogin( ) );
 			}
 		} );
 
 		dialog.show( );
 	}
 
-	private showNotes( login: string ) {
-		this.main.setContent( new NotesView( {
+	/**
+	 * The notes of the user, then the sockets of the live events and of the tasks.
+	 */
+	private _showNotes( login: string ) {
+		this._main.setContent( new NotesView( {
 			flex: true,
 			login,
-			logout: ( ) => this.showLogin( ),
+			logout: ( ) => this._showLogin( ),
 		} ) );
 
 		server.openSockets( ).catch( showError );

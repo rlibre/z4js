@@ -99,7 +99,10 @@ import type { MutexBuffers } from "./mutex";
 import type { TaskReport, Tasks } from "./tasks";
 import { deepFreeze, isString, isUIntNumber } from "./tools";
 
+// default timeout of a call, ms
 const DEFAULT_CALL_MS = 30_000;
+
+// messages not read yet by a worker without onMessage: above, refused
 const MAX_INBOX = 100;
 
 // fired when the worker stops. one per thread, and a thread runs one worker only: the
@@ -113,14 +116,16 @@ let inbox: Inbox = null;
 // the tasks opened by the onMessage or onRun in progress (see tracked)
 const scope = isMainThread ? null : new AsyncLocalStorage<Set<Progress>>( );
 
-// messages between the threads
+// messages from the main thread to a worker
 type ToWorker =
 	| { k: "post", type: string, data: unknown }
 	| { k: "call", id: number, type: string, data: unknown }
 	| { k: "stop" };
 
+// the messages a worker without onMessage reads itself
 type Incoming = Exclude<ToWorker, { k: "stop" }>;
 
+// messages from a worker to the main thread
 type ToMain =
 	| { k: "ready" }
 	| { k: "post", type: string, data: unknown }
@@ -129,50 +134,60 @@ type ToMain =
 	| { k: "task", report: TaskReport }
 	| { k: "stopped" };
 
+/**
+ * What the main thread gives to a worker thread (its workerData).
+ */
 interface StartData {
-	class: string;
-	name: string;
-	instance: number;
-	id: string;
-	data: unknown;
-	config: unknown;
-	mutexes: MutexBuffers;
+	class: string;				// the name its class is registered under
+	name: string;				// its own name
+	instance: number;			// its number among the instances
+	id: string;					// "name@class", or "name@class#instance"
+	data: unknown;				// options.data of workers.start
+	config: unknown;			// the loaded configuration, frozen again in the worker
+	mutexes: MutexBuffers;		// the shared state of the mutexes (mutex.ts)
 }
 
-// -- worker side ----------------------------------------------------------------------
+// ### Worker side ##############################################################
 
 // the log of a worker: same methods as Logger, lines written by the main thread
 export type WorkerLog = Pick<Logger, LogLevel>;
 
-// a post or a call from the main thread, read by peekMessage or getMessage
+/**
+ * A post or a call from the main thread, read by peekMessage or getMessage.
+ */
 export interface WorkerMessage {
-	type: string;
-	data: unknown;
-	// answers a call, nothing for a post. to do before the next message is read: a call
-	// left without answer is rejected then
+	type: string;		// the type given to post or call
+	data: unknown;		// the data given to post or call
+
+	/**
+	 * Answers a call, nothing for a post. To do before the next message is read: a call
+	 * left without answer is rejected then.
+	 */
 	reply( value?: unknown ): void;
 }
 
-// base class of the workers: the code that runs in a thread of its own, receives
-// messages from the main thread and answers or posts back
+/**
+ * Base class of the workers: the code that runs in a thread of its own, receives
+ * messages from the main thread and answers or posts back.
+ */
 export abstract class Worker {
 	// the classes of the entry file, by name. a static registry, because the classes
 	// register themselves when the file is loaded, before runWorker picks one
-	private static readonly registry = new Map<string, new ( ) => Worker>( );
+	private static readonly _registry = new Map<string, new ( ) => Worker>( );
 
-	// the name its class is registered under
-	readonly class: string;
-	// its own name, given by workers.start (default: the name of its class)
-	readonly name: string;
-	readonly instance: number;
-	// "name@class", or "name@class#instance" for a worker started with instances
-	readonly id: string;
-	// what workers.start gave it (options.data): its own copy
-	readonly data: unknown;
-	readonly config: Config;
-	readonly log: WorkerLog;
+	readonly class: string;		// the name its class is registered under
+	readonly name: string;		// its own name, given by workers.start (default: the name of its class)
+	readonly instance: number;	// its number among the instances (0 without instances)
+	readonly id: string;		// "name@class", or "name@class#instance" for a worker started with instances
+	readonly data: unknown;		// what workers.start gave it (options.data): its own copy
+	readonly config: Config;	// the loaded configuration, frozen
+	readonly log: WorkerLog;	// its log, written by the main thread
 
+	/**
+	 * Made by runWorker, from the workerData of the thread.
+	 */
 	constructor( ) {
+		// what the main thread gave
 		const start = workerData as StartData;
 		this.class = start.class;
 		this.name = start.name;
@@ -181,71 +196,106 @@ export abstract class Worker {
 		this.data = start.data;
 		this.config = start.config as Config;
 
+		// each log level sends its lines to the main thread
 		const log = {} as WorkerLog;
 		for( const level of LOG_LEVELS ) {
-			log[level] = ( event, data ) => send( { k: "log", level, event, data } );
+			log[level] = ( event, data ) => {
+				send( { k: "log", level, event, data } );
+			};
 		}
 
 		this.log = log;
 	}
 
-	// a class of the entry file, under the name workers.start asks for
+	/**
+	 * Registers a class of the entry file, under the name workers.start asks for. Throws
+	 * for a name already registered.
+	 */
 	static register( name: string, cls: new ( ) => Worker ) {
-		if( Worker.registry.has( name ) ) {
+		// throws for a name already registered
+		if( Worker._registry.has( name ) ) {
 			throw new Error( `worker class "${name}" is already registered` );
 		}
 
-		Worker.registry.set( name, cls );
+		Worker._registry.set( name, cls );
 	}
 
+	/**
+	 * The class registered under the name, null if none.
+	 */
 	static find( name: string ) {
-		return Worker.registry.get( name ) ?? null;
+		return Worker._registry.get( name ) ?? null;
 	}
 
-	// a message posted to the main thread (the on of its WorkerHandle)
+	/**
+	 * A message posted to the main thread (the on of its WorkerHandle).
+	 */
 	post( type: string, data?: unknown ) {
 		send( { k: "post", type, data } );
 	}
 
-	// the progress of a task created by the main thread (tasks.create, its id comes with
-	// the message), or of a new broadcast task created here ({ broadcast: true }: a
-	// scheduled job nobody asked for). sends "start" at once
+	/**
+	 * The progress of a task created by the main thread (tasks.create, its id comes with
+	 * the message), or of a new broadcast task created here ({ broadcast: true }: a
+	 * scheduled job nobody asked for). Sends "start" at once.
+	 */
 	progress( task: string | { broadcast: true } ): Progress {
-		return isString( task ) ? new Progress( task, false ) : new Progress( randomUUID( ), true );
+		// a task created by the main thread
+		if( isString( task ) ) {
+			return new Progress( task, false );
+		}
+
+		// a broadcast task created here
+		return new Progress( randomUUID( ), true );
 	}
 
-	// called once, before any message
+	/**
+	 * Called once, before any message.
+	 */
 	onStart( ): unknown {
 		return undefined;
 	}
 
-	// the work of a worker that runs until its stop (scheduled tasks, polling...).
-	// started after onStart, beside the messages: workers.start does not wait for it
+	/**
+	 * The work of a worker that runs until its stop (scheduled tasks, polling...).
+	 * Started after onStart, beside the messages: workers.start does not wait for it.
+	 */
 	onRun( ): unknown {
 		return undefined;
 	}
 
-	// a post or a call from the main thread. for a call, the result is the answer.
-	// a worker without onMessage reads its messages itself, in onRun (peekMessage...)
+	/**
+	 * A post or a call from the main thread. For a call, the result is the answer.
+	 * A worker without onMessage reads its messages itself, in onRun (peekMessage...).
+	 */
 	onMessage?( type: string, data: unknown ): unknown;
 
-	// called at the stop, after the end of onRun, before the thread ends
+	/**
+	 * Called at the stop, after the end of onRun, before the thread ends.
+	 */
 	onStop( ): unknown {
 		return undefined;
 	}
 
-	// fired as soon as the stop is asked: to abort a fetch, a timer of node:timers/promises...
+	/**
+	 * Fired as soon as the stop is asked: to abort a fetch, a timer of
+	 * node:timers/promises...
+	 */
 	get signal( ): AbortSignal {
 		return stopper.signal;
 	}
 
-	// true after ms, false at once when the worker stops (or is stopping)
+	/**
+	 * True after ms, false at once when the worker stops (or is stopping).
+	 */
 	wait( ms: number ): Promise<boolean> {
+		// false at once when already stopping
 		const signal = stopper.signal;
 		if( signal.aborted ) {
 			return Promise.resolve( false );
 		}
 
+		// true at the end of the timer, false at the stop: the first one wins
 		return new Promise( resolve => {
 			const stop = ( ) => {
 				clearTimeout( timer );
@@ -261,36 +311,54 @@ export abstract class Worker {
 		} );
 	}
 
-	// the next message, null if there is none: never waits, for a loop that has work to
-	// do. it sees the stop too (this.signal), that a loop without await would never see
+	/**
+	 * The next message, null if there is none: never waits, for a loop that has work to
+	 * do. It sees the stop too (this.signal), that a loop without await would never see.
+	 * Throws in a worker that has an onMessage.
+	 */
 	peekMessage( ): WorkerMessage {
 		return reader( ).peek( );
 	}
 
-	// resolves when a message is there (it is not read) or when the worker stops
+	/**
+	 * Resolves when a message is there (it is not read) or when the worker stops.
+	 * Throws in a worker that has an onMessage.
+	 */
 	waitMessage( ): Promise<void> {
 		return reader( ).wait( );
 	}
 
-	// the next message, waited for. null: the worker stops
+	/**
+	 * The next message, waited for. null: the worker stops. Throws in a worker that has
+	 * an onMessage.
+	 */
 	async getMessage( ): Promise<WorkerMessage> {
 		const box = reader( );
 
 		for( ;; ) {
+			// returns the next message, or null once stopping
 			const message = box.peek( );
-			if( message || stopper.signal.aborted ) {
+			const isOver = !!message || stopper.signal.aborted;
+			if( isOver ) {
 				return message;
 			}
 
+			// nothing yet: until a message or the stop
 			await box.wait( );
 		}
 	}
 }
 
+/**
+ * Sends a message to the main thread.
+ */
 function send( message: ToMain ) {
 	parentPort.postMessage( message );
 }
 
+/**
+ * The inbox of the worker. Throws for a worker that has an onMessage (no inbox).
+ */
 function reader( ): Inbox {
 	if( !inbox ) {
 		throw new Error( "peekMessage, waitMessage and getMessage are for a worker without onMessage" );
@@ -299,23 +367,34 @@ function reader( ): Inbox {
 	return inbox;
 }
 
-// the messages of a worker that reads them itself (peekMessage, waitMessage, getMessage)
-// instead of receiving them in onMessage: they wait here, MAX_INBOX at most
+/**
+ * The messages of a worker that reads them itself (peekMessage, waitMessage, getMessage)
+ * instead of receiving them in onMessage: they wait here, MAX_INBOX at most.
+ */
 class Inbox {
-	private readonly queue: Incoming[] = [];
-	private readonly waiters: ( ( ) => void )[] = [];
-	// the call read by the worker and not answered yet
-	private owed = 0;
+	private readonly _queue: Incoming[] = [];				// the messages not read yet, oldest first
+	private readonly _waiters: ( ( ) => void )[] = [];		// the waits in progress (wait), resolved by _wake
+	private _owed = 0;										// the call read by the worker and not answered yet, 0 if none
 
-	// accept: what runWorker does with a message of the port
-	constructor( private readonly accept: ( message: ToWorker ) => void ) {
-		stopper.signal.addEventListener( "abort", ( ) => this.wake( ) );
+	/**
+	 * accept: what runWorker does with a message of the port.
+	 */
+	constructor( private readonly _accept: ( message: ToWorker ) => void ) {
+		// the stop ends the waits in progress
+		stopper.signal.addEventListener( "abort", ( ) => {
+			this._wake( );
+		} );
 	}
 
+	/**
+	 * Queues a message of the main thread. Above MAX_INBOX, a call is rejected ("worker
+	 * busy") and a post is logged and lost.
+	 */
 	add( message: Incoming ) {
-		if( this.queue.length < MAX_INBOX ) {
-			this.queue.push( message );
-			this.wake( );
+		const hasRoom = this._queue.length < MAX_INBOX;
+		if( hasRoom ) {
+			this._queue.push( message );
+			this._wake( );
 		}
 		else if( message.k === "call" ) {
 			send( { k: "reply", id: message.id, ok: false, error: "worker busy" } );
@@ -325,127 +404,198 @@ class Inbox {
 		}
 	}
 
+	/**
+	 * The next message, null if there is none or when stopping. Never waits.
+	 */
 	peek( ): WorkerMessage {
+		// the call read before and left without answer is rejected
 		this.settle( );
 
 		// read from the port itself: a loop that never awaits would receive nothing, not even its stop
 		let next: { message: ToWorker };
 		while( next = receiveMessageOnPort( parentPort ) ) {
-			this.accept( next.message );
+			this._accept( next.message );
 		}
 
-		const message = stopper.signal.aborted ? null : this.queue.shift( );
+		// returns null when stopping, or when nothing waits
+		if( stopper.signal.aborted ) {
+			return null;
+		}
+
+		const message = this._queue.shift( );
 		if( !message ) {
 			return null;
 		}
 
+		// a call is owed an answer until the next message is read
 		const call = message.k === "call" ? message.id : 0;
-		this.owed = call;
+		this._owed = call;
 
+		// reply answers the call once, if it is still owed
 		return {
 			type: message.type,
 			data: message.data,
 			reply: value => {
-				if( call && this.owed === call ) {
-					this.owed = 0;
+				const isOwed = call !== 0 && this._owed === call;
+				if( isOwed ) {
+					this._owed = 0;
 					send( { k: "reply", id: call, ok: true, value } );
 				}
 			},
 		};
 	}
 
+	/**
+	 * Resolves when a message is there (it is not read) or when the worker stops.
+	 */
 	wait( ): Promise<void> {
-		if( this.queue.length || stopper.signal.aborted ) {
+		// at once when a message waits, or when stopping
+		const isReady = this._queue.length > 0 || stopper.signal.aborted;
+		if( isReady ) {
 			return Promise.resolve( );
 		}
 
-		return new Promise( resolve => this.waiters.push( resolve ) );
+		// otherwise at the next message, or the stop (_wake)
+		return new Promise( resolve => {
+			this._waiters.push( resolve );
+		} );
 	}
 
-	// a call read and left without answer must not wait for its timeout
+	/**
+	 * Rejects the call read and left without answer: it must not wait for its timeout.
+	 */
 	settle( ) {
-		if( this.owed ) {
-			send( { k: "reply", id: this.owed, ok: false, error: "no answer" } );
-			this.owed = 0;
+		if( this._owed ) {
+			send( { k: "reply", id: this._owed, ok: false, error: "no answer" } );
+			this._owed = 0;
 		}
 	}
 
-	private wake( ) {
-		this.waiters.splice( 0 ).forEach( resolve => resolve( ) );
+	/**
+	 * Resolves every wait in progress.
+	 */
+	private _wake( ) {
+		const waiting = this._waiters.splice( 0 );
+		for( const resolve of waiting ) {
+			resolve( );
+		}
 	}
 }
 
-// the progress of one task, seen from the worker (see tasks.ts): "start" at its
-// creation, then the steps, then done or fail. nothing is sent once it ended
+/**
+ * The progress of one task, seen from the worker (see tasks.ts): "start" at its
+ * creation, then the steps, then done or fail. Nothing is sent once it ended.
+ */
 export class Progress {
-	private ended = false;
-	private readonly owner: Set<Progress>;
+	private _ended = false;					// done or fail was called: nothing more is sent
+	private readonly _owner: Set<Progress>;	// the open tasks of the onMessage or onRun that made it, null outside
 
-	// made by worker.progress( )
+	/**
+	 * Made by worker.progress( ): sends "start".
+	 */
 	constructor( readonly id: string, broadcast: boolean ) {
-		this.owner = scope.getStore( ) ?? null;
-		this.owner?.add( this );
+		// one of the open tasks of the onMessage or onRun in progress (closed at its end)
+		this._owner = scope.getStore( ) ?? null;
+		this._owner?.add( this );
+
+		// "start", with broadcast for a task created by the worker
 		send( { k: "task", report: { id, phase: "start", ...( broadcast ? { broadcast } : {} ) } } );
 	}
 
+	/**
+	 * True once done or fail was called.
+	 */
 	get isEnded( ): boolean {
-		return this.ended;
+		return this._ended;
 	}
 
-	// text shown by the client (plain text), percent from 0 to 100, absent if unknown
+	/**
+	 * A step: text shown by the client (plain text), percent from 0 to 100, absent if
+	 * unknown. Nothing once ended.
+	 */
 	step( text: string, percent?: number ) {
-		if( !this.ended ) {
+		if( !this._ended ) {
 			send( { k: "task", report: { id: this.id, phase: "step", text, percent } } );
 		}
 	}
 
+	/**
+	 * Ends the task with success.
+	 */
 	done( text?: string ) {
-		this.end( true, text );
+		this._end( true, text );
 	}
 
+	/**
+	 * Ends the task with a failure.
+	 */
 	fail( text: string ) {
-		this.end( false, text );
+		this._end( false, text );
 	}
 
-	private end( ok: boolean, text: string ) {
-		if( this.ended ) {
+	/**
+	 * Sends the end, once.
+	 */
+	private _end( ok: boolean, text: string ) {
+		// returns when already ended
+		if( this._ended ) {
 			return;
 		}
 
-		this.ended = true;
-		this.owner?.delete( this );
+		// no longer open, then "end"
+		this._ended = true;
+		this._owner?.delete( this );
 		send( { k: "task", report: { id: this.id, phase: "end", ok, text } } );
 	}
 }
 
-// runs onMessage or onRun, then ends the tasks it left open: done if it succeeded, fail
-// if it threw. a forgotten done must not leave a progress bar running forever
+/**
+ * Runs onMessage or onRun, then ends the tasks it left open: done if it succeeded, fail
+ * if it threw (and throws again). A forgotten done must not leave a progress bar
+ * running forever.
+ */
 async function tracked( fn: ( ) => unknown ): Promise<unknown> {
 	const open = new Set<Progress>( );
 
 	try {
+		// the tasks made by fn are added to open (Progress constructor)
 		const result = await scope.run( open, fn );
-		[...open].forEach( p => p.done( ) );
+
+		// fn succeeded: its open tasks are done (a copy: done removes them from the set)
+		for( const progress of [...open] ) {
+			progress.done( );
+		}
+
 		return result;
 	}
 	catch( e ) {
-		[...open].forEach( p => p.fail( "failed" ) );
+		// fn threw: its open tasks fail, then throws again
+		for( const progress of [...open] ) {
+			progress.fail( "failed" );
+		}
+
 		throw e;
 	}
 }
 
-// to call at the end of the entry file: instantiates the worker named in workerData
+/**
+ * To call at the end of the entry file: instantiates the worker named in workerData.
+ * Throws in the main thread, or for a class not registered.
+ */
 export async function runWorker( ): Promise<void> {
+	// throws outside a worker thread
 	if( isMainThread ) {
 		throw new Error( "runWorker: to be called in the workers entry file only" );
 	}
 
+	// throws for a class not registered in the entry file
 	const start = workerData as StartData;
 	const cls = Worker.find( start.class );
 	if( !cls ) {
 		throw new Error( `worker class "${start.class}" is not registered in the workers entry file` );
 	}
 
+	// the configuration frozen again, then the worker
 	deepFreeze( start.config );
 	const worker = new cls( );
 
@@ -453,6 +603,7 @@ export async function runWorker( ): Promise<void> {
 	let chain = Promise.resolve( );
 	let run = Promise.resolve( );
 
+	// a message of the port: queued in the inbox, or handled in turn
 	const accept = ( message: ToWorker ) => {
 		// the stop is signaled at once, not after the messages in the queue
 		if( message.k === "stop" ) {
@@ -473,6 +624,7 @@ export async function runWorker( ): Promise<void> {
 
 	parentPort.on( "message", accept );
 
+	// onStart, then the main thread knows it is ready
 	await worker.onStart( );
 	send( { k: "ready" } );
 
@@ -482,11 +634,16 @@ export async function runWorker( ): Promise<void> {
 	}
 }
 
+/**
+ * Runs onRun to its end. An error that ends it stops the worker, like a crash (the
+ * process exits with 1), unless it is already stopping.
+ */
 async function runLoop( worker: Worker ): Promise<void> {
 	try {
 		await tracked( ( ) => worker.onRun( ) );
 	}
 	catch( e ) {
+		// logged; returns when the worker is stopping anyway
 		worker.log.error( "worker.run.failed", { error: e } );
 		if( stopper.signal.aborted ) {
 			return;
@@ -502,14 +659,19 @@ async function runLoop( worker: Worker ): Promise<void> {
 		}
 	}
 	finally {
+		// a call read in onRun and left without answer is rejected
 		inbox?.settle( );
 	}
 }
 
-// run: the onRun in progress, waited for by the stop
+/**
+ * Handles one message of the main thread. run: the onRun in progress, waited for by
+ * the stop.
+ */
 async function handle( worker: Worker, message: ToWorker, run: ( ) => Promise<void> ) {
 	switch( message.k ) {
-		case "post":
+		// a post: an error is logged
+		case "post": {
 			try {
 				await tracked( ( ) => worker.onMessage( message.type, message.data ) );
 			}
@@ -517,18 +679,23 @@ async function handle( worker: Worker, message: ToWorker, run: ( ) => Promise<vo
 				worker.log.error( "worker.message.failed", { type: message.type, error: e } );
 			}
 			break;
+		}
 
-		case "call":
+		// a call: the result or the error is the answer
+		case "call": {
 			try {
 				const value = await tracked( ( ) => worker.onMessage( message.type, message.data ) );
 				send( { k: "reply", id: message.id, ok: true, value } );
 			}
 			catch( e ) {
-				send( { k: "reply", id: message.id, ok: false, error: e instanceof Error ? e.message : String( e ) } );
+				const error = e instanceof Error ? e.message : String( e );
+				send( { k: "reply", id: message.id, ok: false, error } );
 			}
 			break;
+		}
 
-		case "stop":
+		// the stop: the end of onRun, then onStop, then the thread ends in any case
+		case "stop": {
 			try {
 				await run( );
 				await worker.onStop( );
@@ -538,28 +705,35 @@ async function handle( worker: Worker, message: ToWorker, run: ( ) => Promise<vo
 				parentPort.close( );
 			}
 			break;
+		}
 	}
 }
 
-// -- main side ------------------------------------------------------------------------
+// ### Main side ################################################################
 
 // a class or a worker name: no "@" nor "#", so that an id reads one way only
 const NAME_RE = /^[^@#\s]+$/;
 
-// "name@class": a started worker, in the logs and in the debugger. its instances add
-// "#n" when it was started with instances (see StartOptions)
+/**
+ * "name@class": a started worker, in the logs and in the debugger. Its instances add
+ * "#n" when it was started with instances (see StartOptions).
+ */
 function workerId( cls: string, name: string ): string {
 	return `${name}@${cls}`;
 }
 
+/**
+ * Options of new Workers.
+ */
 export interface WorkersOptions {
-	config: Config;
-	// the entry file of the workers, default: workers.js next to the main script
-	file?: string;
-	// receives the progress of the tasks reported by the workers (tasks.ts)
-	tasks?: Tasks;
+	config: Config;		// the loaded configuration
+	file?: string;		// the entry file of the workers, default: workers.js next to the main script
+	tasks?: Tasks;		// receives the progress of the tasks reported by the workers (tasks.ts)
 }
 
+/**
+ * Options of workers.start.
+ */
 export interface StartOptions {
 	// the name of the worker, default: the name of its class. two workers of the same
 	// class need a name each
@@ -572,107 +746,136 @@ export interface StartOptions {
 	data?: unknown;
 }
 
+/**
+ * One thread of a started worker, as workers.list returns it.
+ */
 export interface WorkerInfo {
-	// "name@class", or "name@class#instance" for a worker started with instances
-	id: string;
-	class: string;
-	name: string;
-	instance: number;
-	threadId: number;
-	started: Date;
-	state: "starting" | "running" | "stopping";
+	id: string;										// "name@class", or "name@class#instance" for a worker started with instances
+	class: string;									// the name its class is registered under
+	name: string;									// its own name
+	instance: number;								// its number among the instances
+	threadId: number;								// the id of its thread
+	started: Date;									// when it was started
+	state: "starting" | "running" | "stopping";		// running once its onStart ended
 }
 
+// a handler of the messages a worker posts
 type PostHandler = ( data: unknown, from: WorkerInfo ) => unknown;
 
+/**
+ * One thread of a started worker, seen from the main thread.
+ */
 interface Running {
-	info: WorkerInfo;
-	thread: NodeWorker;
-	group: Group;
-	// timer null: no timeout (debug)
+	info: WorkerInfo;		// what workers.list returns
+	thread: NodeWorker;		// the Node thread
+	group: Group;			// the worker it belongs to
+	// the calls waiting for their answer, by id. timer null: no timeout (debug)
 	calls: Map<number, { resolve: ( v: unknown ) => void, reject: ( e: Error ) => void, timer: NodeJS.Timeout }>;
 }
 
-// one started worker: its threads and its handlers, shared by Workers (which starts
-// and ends the threads) and by its WorkerHandle (which talks to them)
+/**
+ * One started worker: its threads and its handlers, shared by Workers (which starts
+ * and ends the threads) and by its WorkerHandle (which talks to them).
+ */
 interface Group {
-	handle: WorkerHandle;
-	threads: Running[];
-	// by message type
-	handlers: Map<string, PostHandler>;
+	handle: WorkerHandle;					// the object the application talks to
+	threads: Running[];						// its running threads, one per instance
+	handlers: Map<string, PostHandler>;		// by message type
 }
 
-// a started worker, seen from the main thread: the object the application talks to.
-// made by workers.start, found again by Workers.get
+/**
+ * A started worker, seen from the main thread: the object the application talks to.
+ * Made by workers.start, found again by Workers.get.
+ */
 export class WorkerHandle {
-	// "name@class"
-	readonly id: string;
-	readonly class: string;
-	readonly name: string;
-	private turn = 0;
-	private nextCall = 1;
+	readonly id: string;		// "name@class"
+	readonly class: string;		// the name its class is registered under
+	readonly name: string;		// its own name
+	private _turn = 0;			// the instance whose turn is next
+	private _nextCall = 1;		// id of the next call
 
-	// made by workers.start( ). debug: the calls have no timeout
+	/**
+	 * Made by workers.start( ). threads and handlers are shared with its Group. debug:
+	 * the calls have no timeout.
+	 */
 	constructor(
 		cls: string,
 		name: string,
-		private readonly threads: Running[],
-		private readonly handlers: Map<string, PostHandler>,
-		private readonly debug: boolean,
+		private readonly _threads: Running[],
+		private readonly _handlers: Map<string, PostHandler>,
+		private readonly _debug: boolean,
 	) {
 		this.id = workerId( cls, name );
 		this.class = cls;
 		this.name = name;
 	}
 
-	// one instance, in turn
+	/**
+	 * Posts to one instance, in turn. Throws if the worker is not running.
+	 */
 	post( type: string, data?: unknown ) {
-		this.pick( ).thread.postMessage( { k: "post", type, data } satisfies ToWorker );
+		this._pick( ).thread.postMessage( { k: "post", type, data } satisfies ToWorker );
 	}
 
-	// every instance
+	/**
+	 * Posts to every instance. Throws if the worker is not running.
+	 */
 	broadcast( type: string, data?: unknown ) {
-		for( const w of this.running( ) ) {
-			w.thread.postMessage( { k: "post", type, data } satisfies ToWorker );
+		for( const running of this._running( ) ) {
+			running.thread.postMessage( { k: "post", type, data } satisfies ToWorker );
 		}
 	}
 
-	// one instance, in turn: the result of its onMessage, or its reply. rejects on error,
-	// timeout or crash
+	/**
+	 * Calls one instance, in turn: the result of its onMessage, or its reply. Rejects on
+	 * error, timeout or crash. Throws if the worker is not running.
+	 */
 	call<T = unknown>( type: string, data?: unknown, timeoutMs = DEFAULT_CALL_MS ): Promise<T> {
-		const w = this.pick( );
-		const id = this.nextCall++;
+		// throws if the worker is not running
+		const running = this._pick( );
+		const id = this._nextCall++;
 
 		return new Promise<T>( ( resolve, reject ) => {
-			// debug: the worker may be stopped on a breakpoint
-			const timer = this.debug ? null : setTimeout( ( ) => {
-				w.calls.delete( id );
-				reject( new Error( `worker "${this.id}": call "${type}" timeout` ) );
-			}, timeoutMs );
+			// rejects after timeoutMs, except in debug: the worker may be stopped on a breakpoint
+			let timer: NodeJS.Timeout = null;
+			if( !this._debug ) {
+				timer = setTimeout( ( ) => {
+					running.calls.delete( id );
+					reject( new Error( `worker "${this.id}": call "${type}" timeout` ) );
+				}, timeoutMs );
+			}
 
-			w.calls.set( id, { resolve: resolve as ( v: unknown ) => void, reject, timer } );
-			w.thread.postMessage( { k: "call", id, type, data } satisfies ToWorker );
+			// waits for the reply (_receive) or the end of the thread
+			running.calls.set( id, { resolve: resolve as ( v: unknown ) => void, reject, timer } );
+			running.thread.postMessage( { k: "call", id, type, data } satisfies ToWorker );
 		} );
 	}
 
-	// the messages of this type posted by the worker (one handler)
+	/**
+	 * Handles the messages of this type posted by the worker (one handler per type).
+	 */
 	on( type: string, handler: PostHandler ) {
-		this.handlers.set( type, handler );
+		this._handlers.set( type, handler );
 	}
 
-	private running( ): Running[] {
-		if( !this.threads.length ) {
+	/**
+	 * Its running threads. Throws if there is none.
+	 */
+	private _running( ): Running[] {
+		if( !this._threads.length ) {
 			throw new Error( `worker "${this.id}" is not running` );
 		}
 
-		return this.threads;
+		return this._threads;
 	}
 
-	// in turn among the instances
-	private pick( ): Running {
-		const list = this.running( );
-		this.turn %= list.length;
-		return list[this.turn++];
+	/**
+	 * The next thread, in turn among the instances. Throws if there is none.
+	 */
+	private _pick( ): Running {
+		const list = this._running( );
+		this._turn %= list.length;
+		return list[this._turn++];
 	}
 }
 
@@ -681,143 +884,205 @@ export class WorkerHandle {
 // handler finds the one it calls without having it passed down from the main
 let current: Workers = null;
 
-// the workers seen from the main thread: starts them, finds them again, lists and
-// stops them. one per process
+/**
+ * The workers seen from the main thread: starts them, finds them again, lists and
+ * stops them. One per process.
+ */
 export class Workers {
-	// by worker id
-	private readonly groups = new Map<string, Group>( );
-	private readonly file: string;
+	private readonly _groups = new Map<string, Group>( );	// the started workers, by worker id
+	private readonly _file: string;							// the entry file of the workers
 
-	constructor( private readonly options: WorkersOptions ) {
+	/**
+	 * Throws if a Workers already exists in the process.
+	 */
+	constructor( private readonly _options: WorkersOptions ) {
+		// throws for a second Workers
 		if( current ) {
 			throw new Error( "Workers: one per process, already created" );
 		}
 
-		this.file = options.file ?? join( dirname( process.argv[1] ), "workers.js" );
+		// the entry file, next to the main script by default
+		this._file = _options.file ?? join( dirname( process.argv[1] ), "workers.js" );
 		current = this;
 	}
 
-	// the started worker of this class and name (without name: the one named like its
-	// class). null if it is not started, or ended
+	/**
+	 * The started worker of this class and name (without name: the one named like its
+	 * class). null if it is not started, or ended.
+	 */
 	static get( cls: string, name = cls ): WorkerHandle {
-		return current?.groups.get( workerId( cls, name ) )?.handle ?? null;
+		return current?._groups.get( workerId( cls, name ) )?.handle ?? null;
 	}
 
-	// starts a worker of this registered class and resolves once it ran its onStart (each
-	// of its instances). the result is the object to talk to it
+	/**
+	 * Starts a worker of this registered class and resolves once it ran its onStart (each
+	 * of its instances). The result is the object to talk to it. Throws for an invalid
+	 * class, name or instances, a worker already started, or a thread that failed.
+	 */
 	async start( cls: string, options: StartOptions = {} ): Promise<WorkerHandle> {
+		// throws for an invalid class or name
 		const name = options.name ?? cls;
-		if( !NAME_RE.test( cls ) || !NAME_RE.test( name ) ) {
+		const isValidId = NAME_RE.test( cls ) && NAME_RE.test( name );
+		if( !isValidId ) {
 			throw new Error( `worker: invalid class or name ("${cls}", "${name}")` );
 		}
 
+		// throws for a worker already started
 		const id = workerId( cls, name );
-		if( this.groups.has( id ) ) {
+		if( this._groups.has( id ) ) {
 			throw new Error( `worker "${id}" is already started` );
 		}
 
-		// instances given: a group, each instance has its number
+		// instances given: a group, each instance has its number. throws for an invalid count
 		const numbered = options.instances !== undefined;
 		const count = numbered ? options.instances : 1;
-		if( !isUIntNumber( count ) || count < 1 ) {
+		const isValidCount = isUIntNumber( count ) && count >= 1;
+		if( !isValidCount ) {
 			throw new Error( `worker "${id}": instances must be an integer of 1 or more` );
 		}
 
+		// the worker is registered under its id, its threads still to come
 		const threads: Running[] = [];
 		const handlers = new Map<string, PostHandler>( );
-		const handle = new WorkerHandle( cls, name, threads, handlers, this.options.config.debug );
+		const handle = new WorkerHandle( cls, name, threads, handlers, this._options.config.debug );
 		const group: Group = { handle, threads, handlers };
-		this.groups.set( id, group );
+		this._groups.set( id, group );
 
+		// its threads, each one until its onStart ended; throws if one fails
 		try {
-			await Promise.all( Array.from( { length: count }, ( _, i ) => this.spawn( group, i, numbered, options.data ) ) );
+			const spawning = Array.from( { length: count }, ( _, i ) => this._spawn( group, i, numbered, options.data ) );
+			await Promise.all( spawning );
 		}
 		catch( e ) {
 			// no thread at all (data that cannot be copied...): the name is free again
-			this.forget( group );
+			this._forget( group );
 			throw e;
 		}
 
 		return handle;
 	}
 
+	/**
+	 * Every thread of every worker (copies).
+	 */
 	list( ): WorkerInfo[] {
-		return this.all( ).map( w => ( { ...w.info } ) );
+		return this._all( ).map( running => ( { ...running.info } ) );
 	}
 
-	// no new mutex, the held ones are released, then each worker runs its onStop.
-	// a worker still there after timeoutMs (config.server.shutdownMs) is terminated
-	async stop( timeoutMs = this.options.config.server.shutdownMs ): Promise<void> {
+	/**
+	 * No new mutex, the held ones are released, then each worker runs its onStop.
+	 * A worker still there after timeoutMs (config.server.shutdownMs) is terminated.
+	 */
+	async stop( timeoutMs = this._options.config.server.shutdownMs ): Promise<void> {
 		const logger = Logger.app;
 
+		// no new mutex, and waits for the held ones (logged if some stay held)
 		const held = await closeMutexes( timeoutMs );
 		if( held.length ) {
 			logger.warn( "worker.mutex.held", { mutexes: held } );
 		}
 
-		await Promise.all( this.all( ).map( w => new Promise<void>( resolve => {
-			w.info.state = "stopping";
+		// each thread is asked to stop, and waited for until its exit
+		const stopping = this._all( ).map( running => new Promise<void>( resolve => {
+			running.info.state = "stopping";
 
-			// debug: a worker stopped on a breakpoint is waited for, not terminated
-			const timer = this.options.config.debug ? null : setTimeout( ( ) => {
-				logger.warn( "worker.stop.timeout", { worker: w.info.id } );
-				void w.thread.terminate( );
-			}, timeoutMs );
+			// terminated after timeoutMs, except in debug: a worker stopped on a breakpoint is waited for
+			let timer: NodeJS.Timeout = null;
+			if( !this._options.config.debug ) {
+				timer = setTimeout( ( ) => {
+					logger.warn( "worker.stop.timeout", { worker: running.info.id } );
+					void running.thread.terminate( );
+				}, timeoutMs );
+			}
 
-			w.thread.once( "exit", ( ) => {
+			running.thread.once( "exit", ( ) => {
 				clearTimeout( timer );
 				resolve( );
 			} );
 
-			w.thread.postMessage( { k: "stop" } satisfies ToWorker );
-		} ) ) );
+			running.thread.postMessage( { k: "stop" } satisfies ToWorker );
+		} ) );
+
+		await Promise.all( stopping );
 	}
 
-	private spawn( group: Group, instance: number, numbered: boolean, data: unknown ): Promise<void> {
-		const { config } = this.options;
+	/**
+	 * Starts one thread of the worker. Resolves once its onStart ended, rejects if it
+	 * crashes or exits before.
+	 */
+	private _spawn( group: Group, instance: number, numbered: boolean, data: unknown ): Promise<void> {
+		const { config } = this._options;
 		const logger = Logger.app;
 		const { handle } = group;
-		const id = numbered ? `${handle.id}#${instance}` : handle.id;
-		const start: StartData = { class: handle.class, name: handle.name, instance, id, data, config, mutexes: mutexBuffers( ) };
-		// the name shown by the debugger, and in worker_threads.threadName
-		const thread = new NodeWorker( this.file, { workerData: start, name: id } );
 
-		const w: Running = {
-			info: { id, class: handle.class, name: handle.name, instance, threadId: thread.threadId, started: new Date( ), state: "starting" },
+		// what the thread receives
+		const id = numbered ? `${handle.id}#${instance}` : handle.id;
+		const start: StartData = {
+			class: handle.class,
+			name: handle.name,
+			instance,
+			id,
+			data,
+			config,
+			mutexes: mutexBuffers( ),
+		};
+
+		// the thread, named for the debugger and for worker_threads.threadName
+		const thread = new NodeWorker( this._file, { workerData: start, name: id } );
+
+		// added to the threads of its worker
+		const running: Running = {
+			info: {
+				id,
+				class: handle.class,
+				name: handle.name,
+				instance,
+				threadId: thread.threadId,
+				started: new Date( ),
+				state: "starting",
+			},
 			thread,
 			group,
 			calls: new Map( ),
 		};
 
-		group.threads.push( w );
+		group.threads.push( running );
 
 		return new Promise<void>( ( resolve, reject ) => {
-			thread.on( "message", ( message: ToMain ) => this.receive( w, message, resolve ) );
+			// its messages; "ready" resolves
+			thread.on( "message", ( message: ToMain ) => {
+				this._receive( running, message, resolve );
+			} );
 
+			// a crash is logged; rejects while starting
 			thread.on( "error", e => {
 				logger.error( "worker.crashed", { worker: id, error: e } );
-				if( w.info.state === "starting" ) {
+				if( running.info.state === "starting" ) {
 					reject( e );
 				}
 			} );
 
+			// its end, expected or not
 			thread.on( "exit", code => {
-				this.remove( w );
+				// removed from its worker, its pending calls fail
+				this._remove( running );
 
-				for( const call of w.calls.values( ) ) {
+				for( const call of running.calls.values( ) ) {
 					clearTimeout( call.timer );
 					call.reject( new Error( `worker "${id}" ended` ) );
 				}
 
 				// its running tasks fail
-				this.options.tasks?.workerEnded( id );
+				this._options.tasks?.workerEnded( id );
 
-				const released = releaseThread( w.info.threadId );
+				// the mutexes it held are released (logged)
+				const released = releaseThread( running.info.threadId );
 				if( released.length ) {
 					logger.warn( "worker.mutex.released", { worker: id, mutexes: released } );
 				}
 
-				if( w.info.state !== "stopping" ) {
+				// an end not asked for is logged, and rejects while starting
+				if( running.info.state !== "stopping" ) {
 					logger.error( "worker.exited", { worker: id, code } );
 					reject( new Error( `worker "${id}" exited (${code})` ) );
 				}
@@ -825,20 +1090,27 @@ export class Workers {
 		} );
 	}
 
-	private receive( w: Running, message: ToMain, ready: ( ) => void ) {
+	/**
+	 * A message of a thread. ready: resolves its start.
+	 */
+	private _receive( running: Running, message: ToMain, ready: ( ) => void ) {
 		const logger = Logger.app;
-		const worker = w.info.id;
+		const worker = running.info.id;
 
 		switch( message.k ) {
-			case "ready":
-				w.info.state = "running";
+			// its onStart ended
+			case "ready": {
+				running.info.state = "running";
 				ready( );
 				break;
+			}
 
+			// a post: given to the handler of its type (its error logged), logged if none
 			case "post": {
-				const handler = w.group.handlers.get( message.type );
+				const handler = running.group.handlers.get( message.type );
 				if( handler ) {
-					void Promise.resolve( ).then( ( ) => handler( message.data, { ...w.info } ) ).catch( e => {
+					const handled = Promise.resolve( ).then( ( ) => handler( message.data, { ...running.info } ) );
+					void handled.catch( e => {
 						logger.error( "worker.handler.failed", { worker, type: message.type, error: e } );
 					} );
 				}
@@ -848,71 +1120,99 @@ export class Workers {
 				break;
 			}
 
+			// the answer of a call still waiting (ignored after its timeout)
 			case "reply": {
-				const call = w.calls.get( message.id );
+				const call = running.calls.get( message.id );
 				if( call ) {
-					w.calls.delete( message.id );
+					running.calls.delete( message.id );
 					clearTimeout( call.timer );
-					message.ok ? call.resolve( message.value ) : call.reject( new Error( message.error ) );
+					if( message.ok ) {
+						call.resolve( message.value );
+					}
+					else {
+						call.reject( new Error( message.error ) );
+					}
 				}
 				break;
 			}
 
-			case "log":
+			// a log line, written with the id of the worker
+			case "log": {
 				// the level comes from the worker: checked against the list, as the event name is by the logger
-				if( ( LOG_LEVELS as readonly string[] ).includes( message.level ) && isString( message.event ) ) {
+				const isValidLine = ( LOG_LEVELS as readonly string[] ).includes( message.level ) && isString( message.event );
+				if( isValidLine ) {
 					logger[message.level]( message.event, { ...message.data, worker } );
 				}
 				break;
+			}
 
-			case "task":
-				this.task( w, message.report );
+			// a progress report, for the Tasks
+			case "task": {
+				this._task( running, message.report );
 				break;
+			}
 
-			case "stopped":
+			// the thread ends: its exit does the rest
+			case "stopped": {
 				break;
+			}
 		}
 	}
 
-	// a progress report: passed to the Tasks, refused if it is not theirs
-	private task( w: Running, report: TaskReport ) {
-		const { tasks } = this.options;
+	/**
+	 * A progress report: passed to the Tasks, logged if refused (no Tasks, not theirs,
+	 * too many tasks).
+	 */
+	private _task( running: Running, report: TaskReport ) {
+		const { tasks } = this._options;
 		const logger = Logger.app;
+
+		// the reason of a refusal, null if accepted
 		let refused = "no Tasks given to Workers";
 
 		try {
-			refused = tasks ? tasks.report( report, w.info.id ) : refused;
+			if( tasks ) {
+				refused = tasks.report( report, running.info.id );
+			}
 		}
 		catch {
 			refused = "too many tasks";
 		}
 
 		if( refused ) {
-			logger.warn( "worker.task.refused", { worker: w.info.id, reason: refused } );
+			logger.warn( "worker.task.refused", { worker: running.info.id, reason: refused } );
 		}
 	}
 
-	// every thread of every worker
-	private all( ): Running[] {
-		return [...this.groups.values( )].flatMap( g => g.threads );
+	/**
+	 * Every thread of every worker.
+	 */
+	private _all( ): Running[] {
+		return [...this._groups.values( )].flatMap( group => group.threads );
 	}
 
-	private remove( w: Running ) {
-		const { threads } = w.group;
-		const at = threads.indexOf( w );
+	/**
+	 * Removes an ended thread from its worker, and forgets the worker without threads.
+	 */
+	private _remove( running: Running ) {
+		const { threads } = running.group;
+		const at = threads.indexOf( running );
 		if( at >= 0 ) {
 			threads.splice( at, 1 );
 		}
 
-		this.forget( w.group );
+		this._forget( running.group );
 	}
 
-	// a worker without thread left is not started any more: Workers.get returns null,
-	// and its class and name may be started again
-	private forget( group: Group ) {
+	/**
+	 * A worker without thread left is not started any more: Workers.get returns null,
+	 * and its class and name may be started again.
+	 */
+	private _forget( group: Group ) {
 		const { id } = group.handle;
-		if( !group.threads.length && this.groups.get( id ) === group ) {
-			this.groups.delete( id );
+		const isGone = !group.threads.length && this._groups.get( id ) === group;
+		if( isGone ) {
+			this._groups.delete( id );
 		}
 	}
 }

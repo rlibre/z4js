@@ -10,134 +10,203 @@ import { Application, InputBox } from "x4js";
 // dev server of x4js (another port), the backend then allows its origin (server.cors)
 declare const API_URL: string;
 
+/**
+ * A note in the list.
+ */
 export interface Note {
-	id: string;
-	title: string;
-	author: string;
-	created: string;
+	id: string;			// UUID
+	title: string;		// as typed
+	author: string;		// login of its author
+	created: string;	// creation time, as JSON gives it
 }
 
+/**
+ * A message of /api/live/notes: a note was created or deleted.
+ */
 export interface LiveEvent {
-	event: "created" | "deleted";
-	id: string;
-	title?: string;
-	author?: string;
+	event: "created" | "deleted";	// what happened to the note
+	id: string;						// the note
+	title?: string;					// created only
+	author?: string;				// created only
 }
 
-// a message of /api/tasks: the progress of a task of a worker
+/**
+ * A message of /api/tasks: the progress of a task of a worker.
+ */
 export interface TaskEvent {
-	task: string;
-	phase: "start" | "step" | "end";
-	text?: string;
-	percent?: number;
-	ok?: boolean;
+	task: string;						// id of the task
+	phase: "start" | "step" | "end";	// where the task is
+	text?: string;						// what the worker tells
+	percent?: number;					// how much is done, 0 to 100
+	ok?: boolean;						// at the end: whether it succeeded
 }
 
 // an error answer: the HTTP status and the short message of the backend
 type ServerError = Error & { status: number };
 
+/**
+ * The tokens of the session.
+ */
 interface Tokens {
-	access: string;
-	refresh: string;
+	access: string;		// sent with every call
+	refresh: string;	// gives new tokens when the access one expired
 }
 
-// the calls to the backend, with the tokens of the session (see the header)
+/**
+ * The calls to the backend, with the tokens of the session (see the header).
+ */
 class Server {
-	private tokens: Tokens = null;
+	private _tokens: Tokens = null;	// null when logged out
 
+	/**
+	 * Opens a session; throws when the backend refuses it.
+	 */
 	async login( login: string, password: string ) {
-		this.tokens = await this.send<Tokens>( "POST", "/auth/login", { login, password } );
+		this._tokens = await this._send<Tokens>( "POST", "/auth/login", { login, password } );
 	}
 
+	/**
+	 * Ends the session; a failure of the backend is ignored, the tokens are forgotten
+	 * anyway.
+	 */
 	async logout( ) {
-		if( this.tokens ) {
-			await this.send( "POST", "/auth/logout", { refresh: this.tokens.refresh } ).catch( ( ): void => { } );
-			this.tokens = null;
+		if( this._tokens ) {
+			await this._send( "POST", "/auth/logout", { refresh: this._tokens.refresh } ).catch( ( ): void => { } );
+			this._tokens = null;
 		}
 	}
 
-	// a call to the API: refresh on 401, step-up on 403 "step-up required", then once again.
-	// a FormData body is sent as multipart (files), anything else as JSON
+	/**
+	 * A call to the API: refresh on 401, step-up on 403 "step-up required", then once again.
+	 * A FormData body is sent as multipart (files), anything else as JSON.
+	 */
 	async call<T = any>( method: string, path: string, body?: object | FormData ): Promise<T> {
 		try {
-			return await this.send<T>( method, path, body );
+			return await this._send<T>( method, path, body );
 		}
 		catch( e ) {
 			const { status, message } = e as ServerError;
-			const again = ( status === 401 && await this.refresh( ) ) ||
-				( message === "step-up required" && await this.stepUp( ) );
 
+			// a 401: new tokens, if the refresh token still works
+			let again = false;
+			const isUnauthorized = status === 401;
+			if( isUnauthorized ) {
+				again = await this._refresh( );
+			}
+
+			// otherwise a step-up required: the password asked again
+			const needsStepUp = !again && message === "step-up required";
+			if( needsStepUp ) {
+				again = await this._stepUp( );
+			}
+
+			// throws the error when neither helped, otherwise the call once again
 			if( !again ) {
 				throw e;
 			}
 
-			return this.send<T>( method, path, body );
+			return this._send<T>( method, path, body );
 		}
 	}
 
-	// the live events of the notes and the progress of the tasks
+	/**
+	 * Opens the live events of the notes and the progress of the tasks.
+	 */
 	async openSockets( ) {
-		await this.openSocket<LiveEvent>( "/api/live/notes", e => `note.${e.event}` );
-		await this.openSocket<TaskEvent>( "/api/tasks", e => `task.${e.phase}` );
+		await this._openSocket<LiveEvent>( "/api/live/notes", e => `note.${e.event}` );
+		await this._openSocket<TaskEvent>( "/api/tasks", e => `task.${e.phase}` );
 	}
 
-	// a one-time ticket (POST on the endpoint path), then the socket within 1 s. each
-	// message is fired as a global message, named by nameOf
-	private async openSocket<E>( path: string, nameOf: ( event: E ) => string ) {
+	/**
+	 * A one-time ticket (POST on the endpoint path), then the socket within 1 s. Each
+	 * message is fired as a global message, named by nameOf.
+	 */
+	private async _openSocket<E>( path: string, nameOf: ( event: E ) => string ) {
+		// the ticket
 		const { ticket } = await this.call<{ ticket: string }>( "POST", path );
-		const ws = new WebSocket( `${API_URL.replace( /^http/, "ws" )}${path}?ticket=${encodeURIComponent( ticket )}` );
 
+		// the socket, on the same path
+		const wsBase = API_URL.replace( /^http/, "ws" );
+		const ws = new WebSocket( `${wsBase}${path}?ticket=${encodeURIComponent( ticket )}` );
+
+		// each message, a global message
 		ws.onmessage = e => {
 			const event: E = JSON.parse( e.data );
 			Application.fireGlobal( nameOf( event ), event );
 		};
 	}
 
-	private async send<T>( method: string, path: string, body?: object | FormData ): Promise<T> {
+	/**
+	 * One call, with the access token; returns the JSON answer. Throws a ServerError when
+	 * the status is not 2xx.
+	 */
+	private async _send<T>( method: string, path: string, body?: object | FormData ): Promise<T> {
 		// multipart: the browser writes the content type, with its boundary
-		const form = body instanceof FormData;
-		const headers: Record<string, string> = form ? {} : { "content-type": "application/json" };
-		if( this.tokens ) {
-			headers.authorization = "Bearer " + this.tokens.access;
+		const isMultipart = body instanceof FormData;
+		const headers: Record<string, string> = isMultipart ? {} : { "content-type": "application/json" };
+		if( this._tokens ) {
+			headers.authorization = "Bearer " + this._tokens.access;
 		}
 
-		const res = await fetch( API_URL + path, { method, headers, body: form ? body : body ? JSON.stringify( body ) : undefined } );
-		// a body that is not JSON: no message
+		// the body as it is for multipart, as JSON otherwise, none without a body
+		let payload: BodyInit = undefined;
+		if( isMultipart ) {
+			payload = body;
+		}
+		else if( body ) {
+			payload = JSON.stringify( body );
+		}
+
+		// the answer and its JSON; a body that is not JSON gives no message
+		const res = await fetch( API_URL + path, { method, headers, body: payload } );
 		const json = await res.json( ).catch( ( ): any => null );
 
+		// throws on an error status: z4js answers { error: "short message" }, never more
 		if( !res.ok ) {
-			// z4js answers { error: "short message" }, never more
-			const error: ServerError = Object.assign( new Error( json?.error ?? res.statusText ), { status: res.status } );
+			const message = json?.error ?? res.statusText;
+			const error: ServerError = Object.assign( new Error( message ), { status: res.status } );
 			throw error;
 		}
 
 		return json;
 	}
 
-	private async refresh( ): Promise<boolean> {
-		if( !this.tokens ) {
+	/**
+	 * New tokens from the refresh token. Returns false when there is no session or the
+	 * backend refuses it (the session is then over).
+	 */
+	private async _refresh( ): Promise<boolean> {
+		// returns false when logged out
+		if( !this._tokens ) {
 			return false;
 		}
 
+		// returns false when refused, and forgets the tokens
 		try {
-			this.tokens = await this.send<Tokens>( "POST", "/auth/refresh", { refresh: this.tokens.refresh } );
+			this._tokens = await this._send<Tokens>( "POST", "/auth/refresh", { refresh: this._tokens.refresh } );
 			return true;
 		}
 		catch {
-			this.tokens = null;
+			this._tokens = null;
 			return false;
 		}
 	}
 
-	private async stepUp( ): Promise<boolean> {
+	/**
+	 * Asks the password again and elevates the session. Returns false when the user
+	 * cancels; throws when the backend refuses the password.
+	 */
+	private async _stepUp( ): Promise<boolean> {
+		// returns false when no password is given
 		const password = await InputBox.showAsync( "Cette action demande de confirmer votre mot de passe", "", "Confirmation", { password: true } );
 		if( !password ) {
 			return false;
 		}
 
-		await this.send( "POST", "/auth/stepup", { password } );
+		await this._send( "POST", "/auth/stepup", { password } );
 		return true;
 	}
 }
 
+// the one access to the backend
 export const server = new Server( );

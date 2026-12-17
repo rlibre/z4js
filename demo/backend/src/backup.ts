@@ -8,12 +8,16 @@ import { Logger } from "@r-libre/z4js";
 import type { DemoConfig } from "./config";
 import { backupModel } from "./models";
 
-// starts the periodic backup, returns the function that stops it
+/**
+ * Starts the periodic backup, returns the function that stops it.
+ */
 export function startBackups( config: DemoConfig ): ( ) => void {
+	// the backup folder, created if missing
 	const folder = join( config.data, "backup" );
 	mkdirSync( folder, { recursive: true } );
 	const target = join( folder, "demo.db" );
 
+	// each period, a copy of the database; a failure is logged, the next period tries again
 	const timer = setInterval( async ( ) => {
 		const start = Date.now( );
 		try {

@@ -3,7 +3,9 @@
 
 import { Config } from "@r-libre/z4js";
 
-// the configuration of the demo backend
+/**
+ * The configuration of the demo backend.
+ */
 export class DemoConfig extends Config {
 	// the SQLite file lives there (created if missing)
 	readonly data = this.folder( "data", { create: true } );

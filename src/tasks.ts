@@ -56,136 +56,184 @@ export const MAX_TASK_TEXT = 256;
 
 export type TaskPhase = "start" | "step" | "end";
 
-// what a worker sends to the main thread about a task (workers.ts)
+/**
+ * What a worker sends to the main thread about a task (workers.ts).
+ */
 export interface TaskReport {
-	id: string;
-	phase: TaskPhase;
-	text?: string;
-	percent?: number;
-	ok?: boolean;
-	// a task created by the worker itself: always broadcast
-	broadcast?: boolean;
+	id: string;				// the task (a UUID)
+	phase: TaskPhase;		// start, step or end
+	text?: string;			// plain text shown by the client
+	percent?: number;		// 0 to 100, absent if unknown
+	ok?: boolean;			// end: succeeded
+	broadcast?: boolean;	// a task created by the worker itself: always broadcast
 }
 
-// what a client receives
+/**
+ * What a client receives.
+ */
 export interface TaskMessage {
-	task: string;
-	phase: TaskPhase;
-	text?: string;
-	percent?: number;
-	ok?: boolean;
+	task: string;			// the task (a UUID)
+	phase: TaskPhase;		// start, step or end
+	text?: string;			// plain text, never HTML
+	percent?: number;		// 0 to 100, absent if unknown
+	ok?: boolean;			// end: succeeded
 }
 
+/**
+ * Options of tasks.create.
+ */
 export interface TaskOptions {
-	// sent to every connected user, not only to the one who created the task
-	broadcast?: boolean;
+	broadcast?: boolean;	// sent to every connected user, not only to the one who created the task
 }
 
+/**
+ * A running task, as the main thread follows it.
+ */
 interface Task {
-	id: string;
+	id: string;				// a UUID, the key of the task
 	user: string;			// null: broadcast only
-	broadcast: boolean;
+	broadcast: boolean;		// followed by every connected user
 	worker: string;			// id of the worker that started it ("name@class#instance"), null before
-	text: string;
-	percent: number;
+	text: string;			// text of the last step, "" if none
+	percent: number;		// percent of the last step, null if unknown
 }
 
-// the running tasks and the sockets that follow them (see the header)
+/**
+ * The running tasks and the sockets that follow them (see the header).
+ */
 export class Tasks extends Channel {
-	private readonly tasks = new Map<string, Task>( );
-	private readonly sockets = new Set<WSocket>( );
+	private readonly _tasks = new Map<string, Task>( );	// the running tasks, by id
+	private readonly _sockets = new Set<WSocket>( );	// the open sockets, all of them with a user
 
+	/**
+	 * The channel of the tasks, to mount in a guarded group.
+	 */
 	constructor( ) {
 		super( );
 
+		// the clients only listen; any logged user follows the tasks he may see (his own,
+		// the broadcast ones)
 		this.route( "/", {
-			onOpen: socket => this.open( socket ),
-			// the clients only listen
+			onOpen: socket => {
+				this._open( socket );
+			},
 			onMessage: ( ) => { },
 			onClose: socket => {
-				this.sockets.delete( socket );
+				this._sockets.delete( socket );
 			},
-		// any logged user follows the tasks he may see (his own, the broadcast ones)
 		}, { need: null } );
 	}
 
-	// a new task for the user (the one of the request), or for everybody with broadcast.
-	// returns its id, to give to the worker and to the client
+	/**
+	 * A new task for the user (the one of the request), or for everybody with broadcast.
+	 * Returns its id, to give to the worker and to the client. Throws without user nor
+	 * broadcast, and a 503 HttpError above MAX_TASKS running tasks.
+	 */
 	create( user: string | { id: string }, options: TaskOptions = {} ): string {
+		// throws for a task nobody would follow
 		const owner = isString( user ) ? user : user?.id;
-		if( !owner && !options.broadcast ) {
+		const isBroadcast = !!options.broadcast;
+		const hasFollower = !!owner || isBroadcast;
+		if( !hasFollower ) {
 			throw new Error( "tasks: a task needs a user, or broadcast" );
 		}
 
-		return this.add( owner ?? null, !!options.broadcast ).id;
+		// throws a 503 HttpError when too many tasks run
+		return this._add( owner ?? null, isBroadcast ).id;
 	}
 
-	// a report of a worker. returns why it was refused, null if accepted (workers.ts logs it)
+	/**
+	 * A report of a worker. Returns why it was refused, null if accepted (workers.ts logs
+	 * it). Throws a 503 HttpError for a new broadcast task above MAX_TASKS.
+	 */
 	report( r: TaskReport, worker: string ): string {
-		let task = this.tasks.get( r.id );
+		let task = this._tasks.get( r.id );
 
-		// a broadcast task created by the worker itself, at its start
-		if( !task && r.phase === "start" && r.broadcast && isUUID( r.id ) ) {
-			task = this.add( null, true, r.id );
+		// a broadcast task created by the worker itself, at its start (throws above MAX_TASKS)
+		const isWorkerBroadcast = !task && r.phase === "start" && r.broadcast && isUUID( r.id );
+		if( isWorkerBroadcast ) {
+			task = this._add( null, true, r.id );
 		}
 
+		// returns a refusal for a task unknown, or started by another worker
 		if( !task ) {
 			return "unknown task";
 		}
 
-		if( task.worker && task.worker !== worker ) {
+		const isOtherWorker = !!task.worker && task.worker !== worker;
+		if( isOtherWorker ) {
 			return "task of another worker";
 		}
 
 		task.worker = worker;
 
+		// the text of a step or of the end, plain text cut to MAX_TASK_TEXT
+		const text = isString( r.text ) ? r.text.slice( 0, MAX_TASK_TEXT ) : "";
+
+		// sent to the sockets that follow the task; returns a refusal for an unknown phase
 		switch( r.phase ) {
-			case "start":
-				this.send( task, { task: task.id, phase: "start" } );
+			case "start": {
+				this._send( task, { task: task.id, phase: "start" } );
 				break;
-
-			case "step":
-				task.text = isString( r.text ) ? r.text.slice( 0, MAX_TASK_TEXT ) : "";
+			}
+			case "step": {
+				task.text = text;
 				task.percent = isNumber( r.percent ) ? Math.min( 100, Math.max( 0, r.percent ) ) : null;
-				this.send( task, this.stepOf( task ) );
+				this._send( task, this._stepOf( task ) );
 				break;
-
-			case "end":
-				this.end( task, r.ok === true, isString( r.text ) ? r.text.slice( 0, MAX_TASK_TEXT ) : "" );
+			}
+			case "end": {
+				this._end( task, r.ok === true, text );
 				break;
-
-			default:
+			}
+			default: {
 				return "unknown phase";
+			}
 		}
 
 		return null;
 	}
 
-	// the worker died: its running tasks fail
+	/**
+	 * The worker died: its running tasks fail.
+	 */
 	workerEnded( worker: string ) {
-		for( const task of [...this.tasks.values( )] ) {
+		// a copy: _end removes the task from the map
+		for( const task of [...this._tasks.values( )] ) {
 			if( task.worker === worker ) {
-				this.end( task, false, "worker ended" );
+				this._end( task, false, "worker ended" );
 			}
 		}
 	}
 
-	private add( user: string, broadcast: boolean, id: string = randomUUID( ) ): Task {
-		if( this.tasks.size >= MAX_TASKS ) {
+	/**
+	 * Registers a new task (a new UUID unless id is given). Throws a 503 HttpError above
+	 * MAX_TASKS running tasks.
+	 */
+	private _add( user: string, broadcast: boolean, id: string = randomUUID( ) ): Task {
+		// throws a 503 HttpError when too many tasks run
+		if( this._tasks.size >= MAX_TASKS ) {
 			throw new HttpError( 503 );
 		}
 
+		// the task, without worker until its start
 		const task: Task = { id, user, broadcast, worker: null, text: "", percent: null };
-		this.tasks.set( id, task );
+		this._tasks.set( id, task );
 		return task;
 	}
 
-	private end( task: Task, ok: boolean, text: string ) {
-		this.tasks.delete( task.id );
-		this.send( task, { task: task.id, phase: "end", ok, ...( text ? { text } : {} ) } );
+	/**
+	 * Forgets the task and sends its end ("" for no text).
+	 */
+	private _end( task: Task, ok: boolean, text: string ) {
+		this._tasks.delete( task.id );
+		this._send( task, { task: task.id, phase: "end", ok, ...( text ? { text } : {} ) } );
 	}
 
-	private stepOf( task: Task ): TaskMessage {
+	/**
+	 * The step message of the task, from its last step (no percent if unknown).
+	 */
+	private _stepOf( task: Task ): TaskMessage {
 		return {
 			task: task.id,
 			phase: "step",
@@ -194,34 +242,48 @@ export class Tasks extends Channel {
 		};
 	}
 
-	// a socket that opens catches up with the running tasks it may see
-	private open( socket: WSocket ) {
+	/**
+	 * A socket that opens catches up with the running tasks it may see. A socket without
+	 * user is closed.
+	 */
+	private _open( socket: WSocket ) {
+		// returns after closing a socket without user (unprotected group)
 		if( !socket.user ) {
 			socket.close( 1008, "tasks need a session" );
 			return;
 		}
 
-		this.sockets.add( socket );
+		this._sockets.add( socket );
 
-		for( const task of this.tasks.values( ) ) {
-			if( task.worker && this.mayFollow( socket, task ) ) {
+		// each started task it may see: its start, then its last step if any
+		for( const task of this._tasks.values( ) ) {
+			const isVisible = !!task.worker && this._mayFollow( socket, task );
+			if( isVisible ) {
 				socket.send( { task: task.id, phase: "start" } satisfies TaskMessage );
-				if( task.text || task.percent !== null ) {
-					socket.send( this.stepOf( task ) );
+
+				const hasStep = !!task.text || task.percent !== null;
+				if( hasStep ) {
+					socket.send( this._stepOf( task ) );
 				}
 			}
 		}
 	}
 
-	private send( task: Task, message: TaskMessage ) {
-		for( const socket of this.sockets ) {
-			if( this.mayFollow( socket, task ) ) {
+	/**
+	 * Sends the message to every socket that follows the task.
+	 */
+	private _send( task: Task, message: TaskMessage ) {
+		for( const socket of this._sockets ) {
+			if( this._mayFollow( socket, task ) ) {
 				socket.send( message );
 			}
 		}
 	}
 
-	private mayFollow( socket: WSocket, task: Task ): boolean {
+	/**
+	 * True if the socket may follow the task: a broadcast task, or one of its user.
+	 */
+	private _mayFollow( socket: WSocket, task: Task ): boolean {
 		return task.broadcast || String( socket.user?.id ) === task.user;
 	}
 }

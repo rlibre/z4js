@@ -39,47 +39,108 @@ const MAX_LENGTH = 64;
 
 const STORED_RE = /^pbkdf2-sha256\$(\d+)\$([A-Za-z0-9_-]+)\$([A-Za-z0-9_-]+)$/;
 
-// the same characters typed on two systems may be encoded differently (é as one code
-// point or as e + accent): normalized, they give the same hash
+// the salt of the work done without a stored hash (unknown login): fixed, the result
+// is thrown away
+const NO_HASH_SALT = Buffer.alloc( SALT_BYTES );
+
+/**
+ * The password in its normalized form: the same characters typed on two systems may be
+ * encoded differently (é as one code point or as e + accent), normalized they give the
+ * same hash.
+ */
 function prepare( password: string ): string {
 	return password.normalize( "NFC" );
 }
 
-// a non empty string, short enough to be worth hashing
+/**
+ * True for a non empty string, short enough to be worth hashing.
+ */
 function acceptable( password: unknown ): password is string {
-	return isString( password ) && !!password && password.length <= MAX_LENGTH;
+	const isText = isString( password ) && !!password;
+	return isText && password.length <= MAX_LENGTH;
 }
 
+/**
+ * The PBKDF2 hash of the password, computed in the thread pool of libuv.
+ */
 function derive( password: string, salt: Buffer, iterations: number ): Promise<Buffer> {
 	return pbkdf2Async( prepare( password ), salt, iterations, HASH_BYTES, "sha256" );
 }
 
+/**
+ * The parts of a stored value: m[1] the iterations, m[2] the salt, m[3] the hash.
+ * null if the value is not a string in the stored form.
+ */
+function parseStored( stored: string ): RegExpExecArray {
+	if( !isString( stored ) ) {
+		return null;
+	}
+
+	return STORED_RE.exec( stored );
+}
+
+/**
+ * Hashes a password with a new salt, in the stored form. Throws a TypeError for an
+ * empty or too long password.
+ */
 export async function hashPassword( password: string ): Promise<string> {
+	// throws for a password that is not acceptable
 	if( !acceptable( password ) ) {
 		throw new TypeError( "password: invalid value" );
 	}
 
+	// a new salt, then the hash with the current settings
 	const salt = randomBytes( SALT_BYTES );
 	const hash = await derive( password, salt, ITERATIONS );
-	return `${ALGORITHM}$${ITERATIONS}$${salt.toString( "base64url" )}$${hash.toString( "base64url" )}`;
+
+	const saltText = salt.toString( "base64url" );
+	const hashText = hash.toString( "base64url" );
+	return `${ALGORITHM}$${ITERATIONS}$${saltText}$${hashText}`;
 }
 
-// false for a wrong password, a malformed stored value or an invalid password.
-// the comparison takes the same time whatever the number of matching bytes
+/**
+ * False for a wrong password, an invalid password, or a stored value null or
+ * malformed. Without a valid stored value (unknown login, account without local
+ * password), the same hashing work is done: the answer time does not tell which
+ * accounts exist. The comparison takes the same time whatever the number of matching
+ * bytes.
+ */
 export async function verifyPassword( password: string, stored: string ): Promise<boolean> {
-	const m = isString( stored ) ? STORED_RE.exec( stored ) : null;
-	if( !m || !acceptable( password ) ) {
+	// returns false at once for a password not acceptable, whatever the account
+	if( !acceptable( password ) ) {
 		return false;
 	}
 
+	// no valid stored value: the same work, then returns false
+	const m = parseStored( stored );
+	if( !m ) {
+		await derive( password, NO_HASH_SALT, ITERATIONS );
+		return false;
+	}
+
+	// the password hashed with the salt and the cost of the stored value
 	const expected = Buffer.from( m[3], "base64url" );
-	const hash = await derive( password, Buffer.from( m[2], "base64url" ), Number( m[1] ) );
-	return hash.length === expected.length && timingSafeEqual( hash, expected );
+	const salt = Buffer.from( m[2], "base64url" );
+	const iterations = Number( m[1] );
+	const hash = await derive( password, salt, iterations );
+
+	// compared in constant time (timingSafeEqual throws on different lengths)
+	const isSameLength = hash.length === expected.length;
+	return isSameLength && timingSafeEqual( hash, expected );
 }
 
-// true when the stored hash is weaker than the current settings: store it again
-// (hashPassword) once the password is verified
+/**
+ * True when the stored hash is weaker than the current settings (or malformed): store
+ * it again (hashPassword) once the password is verified.
+ */
 export function needsRehash( stored: string ): boolean {
-	const m = isString( stored ) ? STORED_RE.exec( stored ) : null;
-	return !m || Number( m[1] ) < ITERATIONS;
+	// returns true for a malformed stored value
+	const m = parseStored( stored );
+	if( !m ) {
+		return true;
+	}
+
+	// weaker: fewer iterations than now
+	const iterations = Number( m[1] );
+	return iterations < ITERATIONS;
 }

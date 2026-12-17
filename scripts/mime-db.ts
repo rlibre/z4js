@@ -39,42 +39,24 @@ import { createRequire } from "node:module";
 const require = createRequire( import.meta.url );
 const OUT = new URL( "../src/mime-db.json", import.meta.url );
 
+/**
+ * One type of mime-db.
+ */
 interface MimeEntry {
-	source?: string;
-	charset?: string;
-	extensions?: string[];
-	compressible?: boolean;
+	source?: string;		// who defines the type (iana, apache, nginx)
+	charset?: string;		// default charset of the type
+	extensions?: string[];	// file extensions of the type
+	compressible?: boolean;	// never read by mime-types: dropped
 }
 
 type MimeDb = Record<string, MimeEntry>;
 
-const full: MimeDb = require( "mime-db" );
-
-// the types that share an extension with another one: the only ones that need source
-const owners = new Map<string, string[]>( );
-for( const [type, entry] of Object.entries( full ) ) {
-	for( const ext of entry.extensions ?? [] ) {
-		owners.set( ext, [...( owners.get( ext ) ?? [] ), type] );
-	}
-}
-
-const contested = new Set( [...owners.values( )].filter( list => list.length > 1 ).flat( ) );
-
-const reduced: MimeDb = {};
-for( const [type, entry] of Object.entries( full ) ) {
-	if( !entry.extensions && !entry.charset ) {
-		continue;
-	}
-
-	reduced[type] = {
-		...( entry.source && contested.has( type ) ? { source: entry.source } : {} ),
-		...( entry.charset ? { charset: entry.charset } : {} ),
-		...( entry.extensions ? { extensions: entry.extensions } : {} ),
-	};
-}
-
-// mime-types loaded on the given database (its module cache entry swapped for the time of the load)
+/**
+ * mime-types loaded on the given database: its module cache entry is swapped for the
+ * time of the load, then put back.
+ */
 function mimeTypesOn( db: MimeDb ) {
+	// the cache entry of mime-db replaced by the given database, mime-types forgotten
 	const dbId = require.resolve( "mime-db" );
 	const typesId = require.resolve( "mime-types" );
 	const saved = require.cache[dbId];
@@ -82,42 +64,106 @@ function mimeTypesOn( db: MimeDb ) {
 	require.cache[dbId] = { id: dbId, filename: dbId, loaded: true, exports: db } as NodeJS.Module;
 	delete require.cache[typesId];
 
+	// mime-types loaded again, on that database
 	const types = require( "mime-types" );
 
+	// the cache put back as it was
 	delete require.cache[typesId];
 	require.cache[dbId] = saved;
 	return types;
 }
 
+// ### Reduction ################################################################
+
+const full: MimeDb = require( "mime-db" );
+
+// the types that share an extension with another one: the only ones that need source
+const owners = new Map<string, string[]>( );
+
+for( const [type, entry] of Object.entries( full ) ) {
+	for( const ext of entry.extensions ?? [] ) {
+		const known = owners.get( ext ) ?? [];
+		owners.set( ext, [...known, type] );
+	}
+}
+
+const shared = [...owners.values( )].filter( list => list.length > 1 );
+const contested = new Set( shared.flat( ) );
+
+// the types that mime-types reads, with their fields that it reads, in the same order
+const reduced: MimeDb = {};
+
+for( const [type, entry] of Object.entries( full ) ) {
+	const isRead = !!entry.extensions || !!entry.charset;
+	if( !isRead ) {
+		continue;
+	}
+
+	const kept: MimeEntry = {};
+	const needsSource = !!entry.source && contested.has( type );
+	if( needsSource ) {
+		kept.source = entry.source;
+	}
+
+	if( entry.charset ) {
+		kept.charset = entry.charset;
+	}
+
+	if( entry.extensions ) {
+		kept.extensions = entry.extensions;
+	}
+
+	reduced[type] = kept;
+}
+
+// ### Check ####################################################################
+
 const a = mimeTypesOn( full );
 const b = mimeTypesOn( reduced );
 const differences: string[] = [];
 
+// every extension, by lookup and contentType
 for( const ext of owners.keys( ) ) {
 	for( const fn of ["lookup", "contentType"] ) {
-		if( a[fn]( ext ) !== b[fn]( ext ) ) {
+		const expected = a[fn]( ext );
+		const actual = b[fn]( ext );
+		if( expected !== actual ) {
 			differences.push( `${fn}( "${ext}" )` );
 		}
 	}
 }
 
-for( const type of [...Object.keys( full ), "text/x-unknown", "application/x-unknown", "text/html; charset=latin1"] ) {
+// every type, plus unknown ones and a content type with a charset, by extension,
+// charset and contentType
+const checkedTypes = [...Object.keys( full ), "text/x-unknown", "application/x-unknown", "text/html; charset=latin1"];
+
+for( const type of checkedTypes ) {
 	for( const fn of ["extension", "charset", "contentType"] ) {
-		if( a[fn]( type ) !== b[fn]( type ) ) {
+		const expected = a[fn]( type );
+		const actual = b[fn]( type );
+		if( expected !== actual ) {
 			differences.push( `${fn}( "${type}" )` );
 		}
 	}
 }
 
+// exits without writing anything at the first difference (the first 20 listed)
 if( differences.length ) {
-	console.error( `mime-db: the reduced database differs, nothing written:\n${differences.slice( 0, 20 ).join( "\n" )}` );
+	const listed = differences.slice( 0, 20 ).join( "\n" );
+	console.error( `mime-db: the reduced database differs, nothing written:\n${listed}` );
 	process.exit( 1 );
 }
+
+// ### Writing ##################################################################
 
 // one type per line: readable diffs when mime-db changes
 const lines = Object.entries( reduced ).map( ( [type, entry] ) => `${JSON.stringify( type )}:${JSON.stringify( entry )}` );
 writeFileSync( OUT, `{\n${lines.join( ",\n" )}\n}\n` );
 
+// what was done: version, types and sizes before and after
 const version = require( "mime-db/package.json" ).version;
-console.log( `src/mime-db.json: mime-db ${version}, ${Object.keys( full ).length} -> ${lines.length} types, ` +
-	`${( JSON.stringify( full ).length / 1024 ).toFixed( 0 )} -> ${( JSON.stringify( reduced ).length / 1024 ).toFixed( 0 )} KB, lossless` );
+const fullTypes = Object.keys( full ).length;
+const fullKb = ( JSON.stringify( full ).length / 1024 ).toFixed( 0 );
+const reducedKb = ( JSON.stringify( reduced ).length / 1024 ).toFixed( 0 );
+console.log( `src/mime-db.json: mime-db ${version}, ${fullTypes} -> ${lines.length} types, ` +
+	`${fullKb} -> ${reducedKb} KB, lossless` );

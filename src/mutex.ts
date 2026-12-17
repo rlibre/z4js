@@ -35,10 +35,13 @@
 
 import { isMainThread, threadId, workerData } from "node:worker_threads";
 
+// names in all over the life of the process (a name is never freed)
 const MAX_MUTEXES = 128;
+// longest name, in characters (one byte each, ASCII)
 const NAME_LENGTH = 64;
 const NAME_RE = /^[\x20-\x7e]{1,64}$/;
 
+// the slot that locks the name table, the shutdown flag, then one slot per name
 const NAMES_SLOT = 0;
 const SHUTDOWN_SLOT = 1;
 const FIRST_SLOT = 2;
@@ -46,13 +49,21 @@ const FIRST_SLOT = 2;
 // longest wait between two checks of a slot (a missed notify costs that much at most)
 const POLL_MS = 50;
 
+/**
+ * The shared state of the mutexes, made by the main thread and given to each worker.
+ */
 export interface MutexBuffers {
-	state: SharedArrayBuffer;
-	names: SharedArrayBuffer;
+	state: SharedArrayBuffer;	// Int32 slots: name table lock, shutdown flag, then one per name
+	names: SharedArrayBuffer;	// the names, NAME_LENGTH bytes each, 0 padded
 }
 
-// a mutex could not be taken: timeout, or shutdown in progress
+/**
+ * A mutex could not be taken: timeout, or shutdown in progress.
+ */
 export class LockError extends Error {
+	/**
+	 * reason: why the mutex was not taken.
+	 */
 	constructor( message: string, readonly reason: "timeout" | "shutdown" ) {
 		super( message );
 		this.name = "LockError";
@@ -66,51 +77,86 @@ const ME = threadId + 1;
 // by the workers in workerData.mutexes
 let shared: { buffers: MutexBuffers, state: Int32Array, names: Uint8Array } = null;
 
-// the buffers, to give to a worker (workers.ts)
+/**
+ * The buffers, to give to a worker (workers.ts).
+ */
 export function mutexBuffers( ): MutexBuffers {
 	return views( ).buffers;
 }
 
+/**
+ * The shared buffers and their views, made or received at the first use. Throws in a
+ * worker not started by Workers (no buffers in its workerData).
+ */
 function views( ) {
-	if( !shared ) {
-		const buffers: MutexBuffers = isMainThread
-			? { state: new SharedArrayBuffer( 4 * ( FIRST_SLOT + MAX_MUTEXES ) ), names: new SharedArrayBuffer( NAME_LENGTH * MAX_MUTEXES ) }
-			: workerData?.mutexes;
-
-		if( !buffers ) {
-			throw new Error( "mutex: no shared buffers (worker not started by Workers)" );
-		}
-
-		shared = { buffers, state: new Int32Array( buffers.state ), names: new Uint8Array( buffers.names ) };
+	// returns the views already made
+	if( shared ) {
+		return shared;
 	}
 
+	// the main thread makes the buffers, a worker receives them
+	let buffers: MutexBuffers;
+	if( isMainThread ) {
+		const stateBuffer = new SharedArrayBuffer( 4 * ( FIRST_SLOT + MAX_MUTEXES ) );
+		const namesBuffer = new SharedArrayBuffer( NAME_LENGTH * MAX_MUTEXES );
+		buffers = { state: stateBuffer, names: namesBuffer };
+	}
+	else {
+		buffers = workerData?.mutexes;
+	}
+
+	// throws for a worker not started by Workers
+	if( !buffers ) {
+		throw new Error( "mutex: no shared buffers (worker not started by Workers)" );
+	}
+
+	// the views, kept for the life of the thread
+	const state = new Int32Array( buffers.state );
+	const names = new Uint8Array( buffers.names );
+	shared = { buffers, state, names };
 	return shared;
 }
 
-// -- slots ------------------------------------------------------------------------
+// ### Slots ####################################################################
 
+/**
+ * Takes the slot if it is free, without waiting. True if taken.
+ */
 function tryTake( state: Int32Array, slot: number ): boolean {
 	return Atomics.compareExchange( state, slot, 0, ME ) === 0;
 }
 
+/**
+ * Frees the slot if holder holds it (this thread by default), and wakes its waiters.
+ * False if holder did not hold it.
+ */
 function release( state: Int32Array, slot: number, holder = ME ): boolean {
-	if( Atomics.compareExchange( state, slot, holder, 0 ) !== holder ) {
+	// returns false when the slot is not held by holder
+	const wasHolder = Atomics.compareExchange( state, slot, holder, 0 ) === holder;
+	if( !wasHolder ) {
 		return false;
 	}
 
+	// the slot is free: wakes the waiting threads
 	Atomics.notify( state, slot );
 	return true;
 }
 
-// blocking: only for the name table, held a few microseconds
+/**
+ * Takes the slot within timeoutMs, blocking the thread: only for the name table, held
+ * a few microseconds. False on timeout.
+ */
 function takeSync( state: Int32Array, slot: number, timeoutMs: number ): boolean {
 	const end = Date.now( ) + timeoutMs;
+
 	while( !tryTake( state, slot ) ) {
+		// returns false once the time is over
 		const left = end - Date.now( );
 		if( left <= 0 ) {
 			return false;
 		}
 
+		// sleeps until the holder releases it (POLL_MS at most)
 		const holder = Atomics.load( state, slot );
 		if( holder ) {
 			Atomics.wait( state, slot, holder, Math.min( POLL_MS, left ) );
@@ -120,20 +166,25 @@ function takeSync( state: Int32Array, slot: number, timeoutMs: number ): boolean
 	return true;
 }
 
-// does not block the event loop
+/**
+ * Takes the slot within timeoutMs, without blocking the event loop. False on timeout.
+ */
 async function take( state: Int32Array, slot: number, timeoutMs: number ): Promise<boolean> {
 	const end = Date.now( ) + timeoutMs;
+
 	while( !tryTake( state, slot ) ) {
+		// returns false once the time is over
 		const left = end - Date.now( );
 		if( left <= 0 ) {
 			return false;
 		}
 
+		// waits until the holder releases it (POLL_MS at most)
 		const holder = Atomics.load( state, slot );
 		if( holder ) {
-			const r = Atomics.waitAsync( state, slot, holder, Math.min( POLL_MS, left ) );
-			if( r.async ) {
-				await r.value;
+			const waiting = Atomics.waitAsync( state, slot, holder, Math.min( POLL_MS, left ) );
+			if( waiting.async ) {
+				await waiting.value;
 			}
 		}
 	}
@@ -141,18 +192,26 @@ async function take( state: Int32Array, slot: number, timeoutMs: number ): Promi
 	return true;
 }
 
-// slot of the name, registered at the first use
+/**
+ * The slot of the name, registered at the first use. Throws if the name table cannot
+ * be locked, or is full.
+ */
 function slotOf( name: string ): number {
 	const { state, names } = views( );
 
-	if( !takeSync( state, NAMES_SLOT, 1000 ) ) {
+	// throws if the name table stays locked for 1 s
+	const isTableLocked = takeSync( state, NAMES_SLOT, 1000 );
+	if( !isTableLocked ) {
 		throw new Error( "mutex: cannot lock the name table" );
 	}
 
 	try {
 		for( let i = 0; i < MAX_MUTEXES; i++ ) {
 			const at = i * NAME_LENGTH;
-			if( !names[at] ) {
+
+			// a free entry: the name is new, written there
+			const isFree = !names[at];
+			if( isFree ) {
 				for( let j = 0; j < name.length; j++ ) {
 					names[at + j] = name.charCodeAt( j );
 				}
@@ -160,7 +219,9 @@ function slotOf( name: string ): number {
 				return FIRST_SLOT + i;
 			}
 
-			if( nameAt( names, at ) === name ) {
+			// the entry of the name: already registered
+			const isThisName = nameAt( names, at ) === name;
+			if( isThisName ) {
 				return FIRST_SLOT + i;
 			}
 		}
@@ -169,10 +230,15 @@ function slotOf( name: string ): number {
 		release( state, NAMES_SLOT );
 	}
 
+	// throws when every entry holds another name
 	throw new Error( `mutex: more than ${MAX_MUTEXES} names` );
 }
 
+/**
+ * The name written at offset at of the name table.
+ */
 function nameAt( names: Uint8Array, at: number ): string {
+	// the name ends at the first 0, or after NAME_LENGTH bytes
 	let end = at;
 	while( end < at + NAME_LENGTH && names[end] ) {
 		end++;
@@ -181,75 +247,116 @@ function nameAt( names: Uint8Array, at: number ): string {
 	return String.fromCharCode( ...names.subarray( at, end ) );
 }
 
-// -- mutex ------------------------------------------------------------------------
+// ### Mutex ####################################################################
 
-// a named lock shared by every thread of the process: one holder at a time
+/**
+ * A named lock shared by every thread of the process: one holder at a time.
+ */
 export class Mutex {
-	private readonly slot: number;
+	private readonly _slot: number;	// its slot in the shared state
 
+	/**
+	 * The mutex of this name, registered at its first use in the process. Throws for a
+	 * name not ASCII or too long, or when the name table is full.
+	 */
 	constructor( readonly name: string ) {
-		if( !NAME_RE.test( name ) ) {
+		// throws for a name not ASCII or too long
+		const isValidName = NAME_RE.test( name );
+		if( !isValidName ) {
 			throw new Error( `mutex: name must be ASCII, ${NAME_LENGTH} characters at most` );
 		}
 
-		this.slot = slotOf( name );
+		// throws when the name table is full
+		this._slot = slotOf( name );
 	}
 
-	// runs fn holding the mutex. LockError if not taken within timeoutMs, or after shutdown
+	/**
+	 * Runs fn holding the mutex. Throws a LockError if not taken within timeoutMs, or
+	 * after shutdown.
+	 */
 	async withLock<T>( timeoutMs: number, fn: ( ) => T ): Promise<Awaited<T>> {
-		if( !await this.lock( timeoutMs ) ) {
+		// throws a LockError on timeout (or shutdown, from _lock)
+		const isTaken = await this._lock( timeoutMs );
+		if( !isTaken ) {
 			throw new LockError( `mutex "${this.name}": lock timeout`, "timeout" );
 		}
 
-		return this.run( fn );
+		return this._run( fn );
 	}
 
-	// runs fn holding the mutex, null if held elsewhere for timeoutMs (a task already
-	// running, for a cron). the result of fn is returned: it tells "done" from "busy"
+	/**
+	 * Runs fn holding the mutex, null if held elsewhere for timeoutMs (a task already
+	 * running, for a cron). The result of fn is returned: it tells "done" from "busy".
+	 * Throws a LockError after shutdown.
+	 */
 	async tryLock<T>( timeoutMs: number, fn: ( ) => T ): Promise<Awaited<T>> {
-		return await this.lock( timeoutMs ) ? this.run( fn ) : null;
+		// returns null when held elsewhere (throws a LockError at shutdown, from _lock)
+		const isTaken = await this._lock( timeoutMs );
+		if( !isTaken ) {
+			return null;
+		}
+
+		return this._run( fn );
 	}
 
-	private async lock( timeoutMs: number ): Promise<boolean> {
+	/**
+	 * Takes the mutex within timeoutMs. False on timeout; throws a LockError after
+	 * shutdown, even when the shutdown started while waiting.
+	 */
+	private async _lock( timeoutMs: number ): Promise<boolean> {
+		// throws a LockError when the shutdown started
 		const { state } = views( );
 		checkOpen( state );
 
-		const taken = await take( state, this.slot, timeoutMs );
+		// waits for the slot
+		const taken = await take( state, this._slot, timeoutMs );
 
-		// shutdown started while waiting
-		if( taken && Atomics.load( state, SHUTDOWN_SLOT ) ) {
-			release( state, this.slot );
+		// shutdown started while waiting: released at once, throws a LockError
+		const closedWhileWaiting = taken && Atomics.load( state, SHUTDOWN_SLOT ) !== 0;
+		if( closedWhileWaiting ) {
+			release( state, this._slot );
 			checkOpen( state );
 		}
 
 		return taken;
 	}
 
-	private async run<T>( fn: ( ) => T ): Promise<Awaited<T>> {
+	/**
+	 * Runs fn, then releases the mutex, even when fn throws.
+	 */
+	private async _run<T>( fn: ( ) => T ): Promise<Awaited<T>> {
 		try {
 			return await fn( );
 		}
 		finally {
-			release( views( ).state, this.slot );
+			release( views( ).state, this._slot );
 		}
 	}
 }
 
+/**
+ * Throws a LockError once the shutdown started (closeMutexes).
+ */
 function checkOpen( state: Int32Array ) {
-	if( Atomics.load( state, SHUTDOWN_SLOT ) ) {
+	const isShutdown = Atomics.load( state, SHUTDOWN_SLOT ) !== 0;
+	if( isShutdown ) {
 		throw new LockError( "mutex: shutdown in progress", "shutdown" );
 	}
 }
 
-// -- main thread ------------------------------------------------------------------
+// ### Main thread ###############################################################
 
-// releases the mutexes held by a dead thread, returns their names (to log)
+/**
+ * Releases the mutexes held by a dead thread, returns their names (to log).
+ */
 export function releaseThread( deadThreadId: number ): string[] {
 	const { state, names } = views( );
 	const released: string[] = [];
 
+	// each slot the dead thread holds is freed
 	for( let i = 0; i < MAX_MUTEXES; i++ ) {
-		if( release( state, FIRST_SLOT + i, deadThreadId + 1 ) ) {
+		const wasHeld = release( state, FIRST_SLOT + i, deadThreadId + 1 );
+		if( wasHeld ) {
 			released.push( nameAt( names, i * NAME_LENGTH ) );
 		}
 	}
@@ -257,23 +364,31 @@ export function releaseThread( deadThreadId: number ): string[] {
 	return released;
 }
 
-// no new mutex can be taken any more, then waits until the held ones are released.
-// returns the names still held after timeoutMs (to log)
+/**
+ * No new mutex can be taken any more, then waits until the held ones are released.
+ * Returns the names still held after timeoutMs (to log).
+ */
 export async function closeMutexes( timeoutMs: number ): Promise<string[]> {
+	// no mutex can be taken from now on
 	const { state, names } = views( );
 	Atomics.store( state, SHUTDOWN_SLOT, 1 );
 
+	// the names of the mutexes held at this moment
 	const held = ( ) => {
 		const list: string[] = [];
 		for( let i = 0; i < MAX_MUTEXES; i++ ) {
-			if( Atomics.load( state, FIRST_SLOT + i ) ) {
+			const isHeld = Atomics.load( state, FIRST_SLOT + i ) !== 0;
+			if( isHeld ) {
 				list.push( nameAt( names, i * NAME_LENGTH ) );
 			}
 		}
+
 		return list;
 	};
 
+	// waits until they are all released, or the time is over
 	const end = Date.now( ) + timeoutMs;
+
 	while( held( ).length && Date.now( ) < end ) {
 		await new Promise( resolve => setTimeout( resolve, 20 ) );
 	}

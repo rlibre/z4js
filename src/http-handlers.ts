@@ -27,34 +27,60 @@ import { LockError } from "./mutex";
 import { ShapeError } from "./shared/shape";
 import { errorCode, isIntNumber } from "./tools";
 
+/**
+ * Answers 404 to a request that no route took.
+ */
 export const notFoundHandler: RequestHandler = ( _req, res ) => {
 	res.status( 404 ).json( { error: "Not Found" } );
 };
 
-// errors raised by Express itself (body too large, invalid JSON...) carry a 4xx status
-// and expose = true: the status is safe to send. 0 for any other error
+/**
+ * The status of an error raised by Express itself (body too large, invalid JSON...):
+ * such an error carries a 4xx status and expose = true, so its status is safe to send.
+ * 0 for any other error.
+ */
 function clientStatus( err: unknown ): number {
 	const e = err as { status?: unknown, expose?: unknown };
-	return e?.expose === true && isIntNumber( e.status ) && e.status >= 400 && e.status < 500 ? e.status : 0;
+
+	// returns 0 for an error that Express does not mark as safe to expose
+	const isExposed = e?.expose === true;
+	if( !isExposed ) {
+		return 0;
+	}
+
+	// returns 0 for anything else than a 4xx status
+	const status = e.status;
+	const isClientError = isIntNumber( status ) && status >= 400 && status < 500;
+	return isClientError ? status : 0;
 }
 
+/**
+ * The central error handler: sends only a status and a short message, logs the rest.
+ */
 export function createErrorHandler( ): ErrorRequestHandler {
 	// four parameters: that is how Express recognizes an error handler
 	return ( err, req, res, _next ) => {
+		// the logger of the request carries its id (see server.ts)
+		const log = req.log ?? Logger.app;
+
 		// the response has started (an error after the answer, a broken download): logged,
 		// and an unfinished response is cut, as Express would (it would also write the
-		// error on the console)
+		// error on the console). returns without answering
 		if( res.headersSent ) {
-			( req.log ?? Logger.app ).error( "http.error", { method: req.method, path: req.path, status: res.statusCode, answered: true, err } );
+			log.error( "http.error", { method: req.method, path: req.path, status: res.statusCode, answered: true, err } );
 			if( !res.writableEnded ) {
 				res.destroy( );
 			}
+
 			return;
 		}
 
+		// the status and the message sent, by kind of error: 500 and a fixed text by default
 		let status = 500;
 		let message = "Internal Server Error";
 		const fromExpress = clientStatus( err );
+		// SQLSTATE 22001: value too long for the column, the client's fault, not a server error
+		const isValueTooLong = errorCode( err ) === "22001";
 
 		if( err instanceof HttpError ) {
 			status = err.code;
@@ -73,22 +99,20 @@ export function createErrorHandler( ): ErrorRequestHandler {
 			status = fromExpress;
 			message = statusText( status );
 		}
-		else if( errorCode( err ) === "22001" ) {
-			// value too long for the column: the client's fault, not a server error
+		else if( isValueTooLong ) {
 			status = 400;
 			message = "value too long";
 		}
 
-		if( !isIntNumber( status ) || status < 400 || status > 599 ) {
+		// anything else than an error status (an HttpError built with 200...) becomes a 500
+		const isErrorStatus = isIntNumber( status ) && status >= 400 && status <= 599;
+		if( !isErrorStatus ) {
 			status = 500;
 			message = "Internal Server Error";
 		}
 
-		// req.path has no query string
+		// logged: an error for a 5xx, a rejection for a 4xx. req.path has no query string
 		const data = { method: req.method, path: req.path, status };
-
-		// the logger of the request carries its id (see server.ts)
-		const log = req.log ?? Logger.app;
 
 		if( status >= 500 ) {
 			log.error( "http.error", { ...data, err } );
@@ -97,6 +121,7 @@ export function createErrorHandler( ): ErrorRequestHandler {
 			log.info( "http.rejected", data );
 		}
 
+		// the answer: the status and the short message only
 		res.status( status ).json( { error: message } );
 	};
 }

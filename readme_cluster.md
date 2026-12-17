@@ -50,14 +50,18 @@ The SQLite setup is the ultra-light mode of z4js (small projects, desktop). It s
 single-process by nature and will never pay for anything else: no extra code, no extra
 dependency.
 
-## Refusing a second instance (planned)
+## Refusing a second instance
 
-A second instance should fail at startup instead of running silently with weakened
-protections:
+A second instance fails at startup instead of running silently with weakened
+protections. `database.open( sql )` takes the lock, database by database:
 
-- SQLite: an exclusive lock on the database file (`locking_mode = EXCLUSIVE`, to be
-  validated with WAL and `checkAll`);
-- Postgres: an advisory lock taken at startup on a connection kept open.
+- SQLite: the `exclusive` option of the connection (`locking_mode = EXCLUSIVE`, taken
+  at the opening and held until `end( )`); typically `exclusive: !config.debug`, so
+  that an SQL editor can still open the file in development;
+- Postgres: an advisory lock (per schema) taken on a connection kept open for the life
+  of the process.
+
+A read-only database takes no lock: it is often shared with other applications.
 
 ## A multi-instance mode (not planned until needed)
 

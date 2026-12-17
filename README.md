@@ -27,14 +27,14 @@ z4js takes the other road. One package provides the pieces a business backend ac
 ## Three lines tell the whole story
 
 ```ts
-const api = RouteGroup.guarded( "/api", sessions.guard, access )
+const api = RouteGroup.guarded( "/api", auth )
 	.add( "/notes", new NotesEP( ) )
 	.add( "/live", live );
 
-const auth = RouteGroup.unprotected( "/auth" )
-	.add( "/", sessions.endPoints );
+const open = RouteGroup.unprotected( "/auth" )
+	.add( "/", auth.endPoints );
 
-await serve( { config, groups: [api, auth], statics: [{ path: "/", folder: config.www }] } );
+await serve( { config, groups: [api, open], statics: [{ path: "/", folder: config.www }] } );
 ```
 
 The whole exposed surface is visible in the main. A group is either guarded or unprotected, and you have to say which one: an open route stands out in review instead of hiding behind a forgotten middleware.
@@ -51,7 +51,7 @@ export class NotesEP extends EndPoints {
 
 		this.get( "/item/:id", this.on_item, { need: "notes/read" } );
 		this.post( "/create", this.on_create, { need: "notes/create" } );
-		this.del( "/item/:id", this.on_delete, { need: "notes/delete", filter: Sessions.stepUp } );
+		this.del( "/item/:id", this.on_delete, { need: "notes/delete", filter: Auth.stepUp } );
 	}
 
 	async on_create( ctx: Ctx<{ id: string }> ) {
@@ -91,14 +91,16 @@ The file arrives with the request of the action, so the access check is the usua
 Security is not a chapter at the end of the documentation. It is what happens when you write nothing special.
 
 - **Configuration**: an unknown key in the file is an error, never silently ignored. Secrets live in separate files. TLS is mandatory outside the loopback address. `trust proxy` is off until you say otherwise.
-- **Sessions**: opaque tokens, no cookies, only their SHA-256 hash stored. 15 minute access tokens, refresh tokens rotated on every use, and a reused refresh token ends the session (theft detected).
+- **Sessions**: opaque tokens, no cookies, only their SHA-256 hash stored. 15 minute access tokens, refresh tokens rotated on every use, and a reused refresh token ends the session (theft detected), even when two refreshes race with the same token.
 - **Passwords**: PBKDF2-SHA256, 600,000 iterations, constant time comparison. An unknown login takes as long as a wrong password. Hashes are upgraded at the next login when the settings change.
-- **Step-up**: a sensitive route adds `Sessions.stepUp` as a filter. Without a recent confirmation of identity, the answer is `403 step-up required`.
-- **Access rights**: four actions per resource, nothing else: `notes/create`, `notes/read`, `notes/update`, `notes/delete` (plus `notes/*` and `*`). An import creates, so it needs `notes/create`: no right is ever invented for a feature. Rights are cached 5 seconds. In debug mode, a handler that forgets to check access is reported.
+- **Your users, our sessions**: users and sessions are kept by two providers. z4js provides both (`UserManager`, `SessionManager`, in your database or in memory), and an application may write its own: users in an existing database, an LDAP directory. The sensitive part (tokens, rotation, theft detection, rate limits, step-up, rights) stays in `Auth`, whatever the provider; a conformance suite (`@r-libre/z4js/testing`) checks a provider.
+- **API keys**: for programs calling your API, `auth.createKey` gives a `z4k_...` key, shown once, stored as a hash. A key is a permanent session of its user: same guard, same rights, revoked with him, never raised by a step-up, optionally expiring. Several per user, one per program, so that a leaked one is removed alone.
+- **Step-up**: a sensitive route adds `Auth.stepUp` as a filter. Without a recent confirmation of identity, the answer is `403 step-up required`.
+- **Access rights**: four actions per resource, nothing else: `notes/create`, `notes/read`, `notes/update`, `notes/delete` (plus `notes/*` and `*`). An import creates, so it needs `notes/create`: no right is ever invented for a feature. Rights are cached 5 seconds. A route that does not say the right it needs (`need`, `null` for none) is refused when it is declared.
 - **Rate limits**: login attempts per IP and per account, token refreshes, and every API route.
 - **Errors**: one central handler. The client receives a status and a short message; the cause goes to the log, never to the response.
 - **Security log**: a closed list of events (`auth.login.failed`, `auth.unauthorized`, `auth.stepup.failed`...), never filtered, in its own file.
-- **WebSockets**: in a guarded group, a socket opens only with a one-time ticket, bound to the endpoint and the user, valid one second.
+- **WebSockets**: in a guarded group, a socket opens only with a one-time ticket, bound to the endpoint and the session, valid one second. A socket keeps its identity for life, and the end of its session closes it: logout, revoked user or key, stolen refresh token, expiry. An optional lease makes the client renew it on the socket itself, rights checked again.
 - **Uploads**: only the declared file fields, each with its size limit, streamed to disk under a random name, deleted at the end of the request unless kept.
 
 ---
@@ -109,7 +111,7 @@ Security is not a chapter at the end of the documentation. It is what happens wh
 // the notes table
 export class NotesModel extends Model {
 	constructor( ) {
-		super( "notes", 40 );
+		super( "notes", { priority: 40 } );
 	}
 
 	override async onMigrate( db: Db, version: number ): Promise<number> {
@@ -122,20 +124,34 @@ export class NotesModel extends Model {
 }
 ```
 
-No numbered migration files. A model inspects the real state of the database (`hasTable`, `hasField`...) and brings it where it must be, because in development the database is often edited by hand and a version number does not follow. Every model migrates in **one transaction**: it all succeeds, or nothing changed. `Model.checkAll` replays everything then rolls back, `Model.validateAll` refuses to start on a mismatch.
+No numbered migration files. A model inspects the real state of the database (`hasTable`, `hasField`...) and brings it where it must be, because in development the database is often edited by hand and a version number does not follow. Every model of a database migrates in **one transaction**: it all succeeds, or nothing changed. `Database.main.open( sql )` takes the lock of the single instance, migrates, then validates: the application refuses to start on a mismatch. `check( sql )` replays everything then rolls back.
+
+A second database is an object, declared like a model: `new Database( "legacy", { readOnly: true } )`. A read-only database is never migrated nor locked, and its connection must be read-only. A transaction covers its own database: the migration of a model can read another database through its models, which copies an old database into a new one without SQL outside the models.
 
 ---
 
-## Postgres or SQLite, one style
+## Postgres, SQLite or MySQL, one style
 
-Postgres through [postgres.js](https://github.com/porsager/postgres) for sites, SQLite through `node:sqlite` for small projects and desktop apps. Both are written the same way, with tagged templates:
+Postgres through [postgres.js](https://github.com/porsager/postgres) for sites, SQLite through `node:sqlite` for small projects and desktop apps, MySQL and MariaDB through a client of z4js for the databases that already run on them. Each driver has its own path and a default export: changing database changes only the path, and a bundle embeds only the driver imported.
+
+```ts
+import database from "@r-libre/z4js/sqlite";          // or "@r-libre/z4js/postgresql", "@r-libre/z4js/mysql"
+const sql = database( join( config.data, "app.db" ) );
+await Database.main.open( sql );
+```
+
+All are written the same way, with tagged templates:
 
 ```ts
 const [note] = await sql`select * from notes where id = ${id}`;
 await sql`insert into notes ${sql( note )}`;
 ```
 
+The Postgres driver returns the real `sql` object of postgres.js, with the settings of z4js imposed: the session in UTC, TLS required outside the loopback and always verified.
+
 The SQLite wrapper adds no dependency. It queues requests during a transaction, limits its duration, caches prepared statements, and converts booleans, dates and JSON both ways.
+
+The MySQL / MariaDB client adds no dependency either: one client for both servers, reduced to what z4js needs, so it can only do what is safe. The password never in the URL, TLS required outside the loopback and always verified (chain and host name), values always bound to prepared statements, the session in UTC, integers beyond `Number.MAX_SAFE_INTEGER` refused rather than rounded. Clear-text authentication, compression and multiple result sets are refused.
 
 ---
 
@@ -235,7 +251,7 @@ One line per event: date, level, request id, event name, then the data in JSON. 
 npx z4js apidoc --out=api.json
 ```
 
-No annotations, no decorators, no YAML in comments. The TypeScript compiler reads your sources and writes an OpenAPI 3 description: full paths, protection, path parameters, body and query fields with their types and limits, the statuses you answer (`res.status( 201 )`, `new HttpError( 404, "unknown note" )`), and the comment above each handler. Nothing runs. Anything that is not a literal is reported, never guessed. Open the result in Bruno, Postman or Scalar.
+No annotations, no decorators, no YAML in comments. The TypeScript compiler reads your sources and writes an OpenAPI 3 description: full paths, protection, path parameters, body and query fields with their types and limits, the statuses you answer (`ctx.status( 201 )`, `new HttpError( 404, "unknown note" )`), and the comment above each handler. Nothing runs. Anything that is not a literal is reported, never guessed. Open the result in Bruno, Postman or Scalar.
 
 ---
 
@@ -244,19 +260,22 @@ No annotations, no decorators, no YAML in comments. The TypeScript compiler read
 | Package | Why |
 |---|---|
 | `express` 5 | HTTP routing |
-| `postgres` | Postgres access |
+| `postgres` | Postgres access (optional peer dependency: installed by the applications that use Postgres) |
 | `ws` | WebSockets (`noServer` mode, one `upgrade` listener) |
 | `esbuild` | build (`z4js build`, `z4js dev`) |
 | `@fastify/busboy` | files sent with a request (multipart), streamed to disk |
 
-That is all. No ORM, no validation library, no logger, no session store, no JWT library, no upload middleware. And what Express brings along is kept in check: two aliases in the build replace the 500 KB of encoding tables of `iconv-lite` by the `TextDecoder` Node already has, and the 157 KB of `mime-db` by the 54 KB that are actually read. The demo bundle goes from 1280 KB to 776 KB, and its workers from 684 KB to 29 KB. Sources are published as TypeScript, as is: what you debug is what was written.
+That is all. No ORM, no MySQL library (z4js has its own client), no validation library, no logger, no session store, no JWT library, no upload middleware. And what Express brings along is kept in check: two aliases in the build replace the 500 KB of encoding tables of `iconv-lite` by the `TextDecoder` Node already has, and the 157 KB of `mime-db` by the 54 KB that are actually read. The demo bundle goes from 1280 KB to 776 KB, and its workers from 684 KB to 29 KB. Sources are published as TypeScript, as is: what you debug is what was written.
 
 ---
 
 ## Getting started
 
+z4js needs Node 24.10 or later.
+
 ```
 npm install @r-libre/z4js
+npm install postgres          # only for Postgres: SQLite and MySQL need nothing more
 ```
 
 Look at `demo/`: a notes application, backend and frontend. It shows accounts and rights, the step-up before a deletion, live notifications through WebSocket, the import of a text file, a word count done by a worker with its progress shown live, and a periodic backup of the database, on an exclusive SQLite connection in production.
@@ -280,9 +299,10 @@ Checks for the framework itself:
 ```
 npm install
 npm run typecheck
+npm test
 ```
 
-The second type check compiles `src/shared` without the types of Node nor the DOM, so that `@r-libre/z4js/shape` stays usable on the server and on the client.
+The type check compiles the sources, the command line, the scripts and the tests, then a second one compiles `src/shared` without the types of Node nor the DOM, so that `@r-libre/z4js/shape` stays usable on the server and on the client.
 
 ---
 

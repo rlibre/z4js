@@ -8,14 +8,15 @@ Une petite application de notes : un backend z4js et un frontend x4js.
 ## Ce qu'elle montre
 
 - Configuration par un fichier JSON (`backend/env/dev.json`), dont le dossier sert de référence pour les chemins relatifs.
-- Base SQLite créée et migrée au démarrage (`users`, `groups`, `sessions`, `notes`), avec deux comptes :
+- Base SQLite créée et migrée au démarrage (`z4_users`, `z4_groups`, `z4_sessions`, `notes`), avec deux comptes :
   - `admin` / `admin-demo` : tous les droits (`*`) ;
   - `reader` / `reader-demo` : lecture seule (`notes/read`).
-- Connexion par mot de passe, jetons d'accès et de rafraîchissement, droits vérifiés par `userHasAccess`.
+- Connexion par mot de passe, jetons d'accès et de rafraîchissement, droits vérifiés par `Auth` (`need` des routes). Les comptes sont dans `z4_users` et `z4_groups` (`UserManager`), les sessions dans `z4_sessions` (`SessionManager`) ; une ancienne base de la démo est copiée dans ces tables au premier démarrage.
 - Suppression d'une note protégée par un step-up : le mot de passe est redemandé.
 - Notifications en direct (WebSocket avec ticket) quand une note est créée ou supprimée.
 - Comptage des mots fait par un worker (`stats`), avec un mutex partagé.
-- Sauvegarde périodique de la base par un worker qui tourne jusqu'à l'arrêt (`backup`, `onRun`) : `data/backup/demo.db`, toutes les `backupMinutes` (1 par défaut). C'est une tâche broadcast : chaque utilisateur connecté voit une notification à sa fin.
+- Base ouverte en exclusif hors debug (`exclusive: !config.debug`) : une seconde instance ne démarre pas. En debug, la base reste ouverte aux éditeurs SQL.
+- Sauvegarde périodique de la base, sur la connexion principale (`backup.ts`, `backupModel.copyTo`, `vacuum into`) : `data/backup/demo.db`, toutes les `backupMinutes` (1 par défaut), journalisée (`backup.done`). Elle ne passe pas par un worker : en exclusif, aucune autre connexion ne peut ouvrir la base.
 - Upload : « Importer un fichier texte » envoie un `.txt` en multipart à `POST /api/notes/import` (droit `notes/create`), qui en fait une note titrée par le nom du fichier ; le fichier n'est pas gardé.
 - Progression d'une tâche longue : « Recompter (tâche) » appelle `POST /api/notes/recount` (`202 { task }`), le worker `stats` compte note par note et rapporte sa progression, affichée dans un `ProgressionBox` (socket `/api/tasks`).
 
@@ -48,4 +49,4 @@ Configuration de lancement (`.vscode/launch.json`) :
         "outFiles": ["${workspaceFolder}/demo/backend/dist/**/*.js"]
     }
 
-La configuration est en mode `debug` : un point d'arrêt dans le worker ne le fait pas passer pour mort, et un handler qui oublie le contrôle d'accès est signalé dans le journal.
+La configuration est en mode `debug` : un point d'arrêt dans un worker ne le fait pas passer pour mort, et la base n'est pas ouverte en exclusif.
